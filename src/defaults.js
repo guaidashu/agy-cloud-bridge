@@ -31,7 +31,14 @@ export const DEFAULT_CONFIG = {
     env: {},
     extraArgs: [],
   },
+  // 可插拔多 Harness 配置（默认 "agy" 100% 兼容上方 config.agy；可登记 claude / codex / gemini / custom 自研执行器）
+  harnesses: {
+    default: "agy",
+    profiles: {},
+  },
   security: {
+    // 设为 true 时强制要求每次请求携带 X-Bridge-User 并通过本地登记的该用户独立密钥验签
+    requireUserAuth: false,
     deniedReadRoots: [
       "~/.agy-bridge",
       "~/.ssh",
@@ -74,5 +81,7 @@ export const DEFAULT_CONFIG = {
   notify: {
     webhookUrl: "",
   },
+  // 多用户云端协同独立签名密钥表（userId -> { id, name, key, enabled, role, allowedProjects, allowedHarnesses, defaultHarness }）
+  users: {},
   projects: [],
 };

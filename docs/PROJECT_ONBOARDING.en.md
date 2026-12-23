@@ -87,7 +87,11 @@ node /path/to/agy-cloud-bridge/src/cli.js enroll /path/to/my-web --group my-app 
 | `--branches "main,feat/*"` | Allowed branch glob allowlist |
 | `--fast-paths "regex1,regex2"` | Regex list for zero-token `git pull` without launching local `agy` |
 | `--local-marker <relPath>` | Gitignored local marker file (default `.agy-local`) |
-| `--dirty-policy safe-block\|worktree` | Pre-flight policy when local repo has uncommitted changes (`safe-block` protects edits; `worktree` uses an isolated temporary worktree) |
+| `--dirty-policy safe-block\|auto-stash\|worktree` | Pre-flight policy when local repo has uncommitted changes (`safe-block` protects edits; `auto-stash` stashes; `worktree` uses an isolated temporary worktree) |
+| `--harness <name>` | Default local harness for this project (`agy`, `claude`, `codex`, `gemini`, or custom profile name) |
+| `--allowed-harnesses "agy,claude"` | Whitelist of local harnesses allowed for this project |
+| `--require-user-auth` | Require per-user `X-Bridge-User` HMAC signature via gitignored `current_user*` files (omits shared `projectToken` from `.agents/bridge.json`) |
+| `--allowed-users "alice,bob"` | Whitelist of registered Cloud user IDs allowed to dispatch to this project |
 | `--allow-push` / `--no-push` | Whether local `agy` is allowed to `git push` fixes (default: enabled) |
 | `--max-rounds <n>` | Max Cloud ⇄ Local round-trips per `--workflow` before circuit breaker trips (default `5`) |
 | `--context "<text>"` | Local startup, port, and verification instructions injected into workspace rules |
@@ -106,8 +110,9 @@ node /path/to/agy-cloud-bridge/src/cli.js enroll /path/to/my-web --group my-app 
 | `.agents/skills/cloud-local-handoff/SKILL.md` | ✅ Yes | Repo-local handoff instructions and exit-code guide |
 | `.agents/skills/cloud-local-handoff/scripts/handoff.sh` | ✅ Yes | Zero-env-var dual-runtime (`python3` / `node`) dispatch client |
 | `AGENTS.md` | ✅ Yes | Idempotent `<!-- AGY_CLOUD_BRIDGE_START -->` pointer section |
-| `.gitignore` | ✅ Yes | Idempotently adds `.agy-local` (or custom `--local-marker`) |
+| `.gitignore` | ✅ Yes | Idempotently adds `.agy-local`, `current_user*`, and `.agents/current_user*` |
 | `.agy-local` | ❌ **Local only** | Gitignored marker distinguishing local machine from Cloud sandbox |
+| `.agents/current_user.<session>.<user>.json` | ❌ **Cloud session only** | Gitignored per-session user identity & signing key file created via `handoff.sh user-init` (`0600`) |
 
 ### Anti-Recursion & Pre/Post-flight Protection
 

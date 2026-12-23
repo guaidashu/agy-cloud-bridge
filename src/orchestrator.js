@@ -1,8 +1,18 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runAgy } from "./agy-runner.js";
+import { signCanonical } from "./auth.js";
 import { inspectRepoHygiene, purgeRunArtifacts, recoverPostFlightRepoHygiene, sweepExpiredRuns } from "./cleanup.js";
-import { canAccessPeerProject, findGroupPeers, findProject, loadConfig } from "./config.js";
+import {
+  canAccessPeerProject,
+  canUserAccessProject,
+  canUserUseHarness,
+  findGroupPeers,
+  findProject,
+  findUser,
+  loadConfig,
+} from "./config.js";
 import {
   listGitRefRequests,
   matchesFastPaths,
@@ -11,8 +21,18 @@ import {
   readGitRefJson,
   runGit,
 } from "./git-sync.js";
+import { resolveHarnessProfile, runHarness } from "./harness-runner.js";
 import { createRedactor, redactValue } from "./redact.js";
-import { ensureDir, errorSummary, expandPath, readJson, Semaphore, shortId, writeJsonAtomic } from "./util.js";
+import {
+  ensureDir,
+  errorSummary,
+  expandPath,
+  readJson,
+  Semaphore,
+  shortId,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from "./util.js";
 import { syncBridgeWorkspace } from "./workspace.js";
 
 const TERMINAL_STATUSES = new Set(["succeeded", "fast_synced", "failed", "blocked", "cancelled"]);
@@ -107,9 +127,15 @@ export function buildAgyPrompt({ record, project, prep, peerPreps = [], runScrat
           changedList,
         ].join("\n");
 
+  const userHeaderLines = record.userId
+    ? [`- **触发云端用户**：\`${record.userId}\`${record.userSessionId ? `（会话 \`${record.userSessionId}\`）` : ""}`]
+    : [];
+
   return [
     `## 云端协同任务派发（${record.handoffId}）`,
     `- **所属项目**：${project.name || project.id}（${project.id}${project.group ? ` · 组 ${project.group}` : ""}）`,
+    ...userHeaderLines,
+    `- **执行 Harness**：\`${record.harness || "agy"}\``,
     `- **工作流 / 轮次**：${record.workflowId} · 第 ${record.round} 轮`,
     `- **主仓库目录**：\`${prep.workingDir}\``,
     `- **分支与提交**：\`${record.branch}\` @ \`${prep.afterHead.slice(0, 12)}\``,
@@ -133,8 +159,10 @@ export class Orchestrator {
     this.home = home;
     this.config = config;
     this.logger = logger;
+    this._hasCustomRunAgy = Boolean(adapters.runAgy && !adapters.runHarness);
     this.adapters = {
       runAgy,
+      runHarness,
       prepareRepoForHandoff,
       inspectRepoHygiene,
       recoverPostFlightRepoHygiene,
@@ -235,7 +263,7 @@ export class Orchestrator {
       for (const [k, v] of entries.slice(0, maxHistory)) trimmed[k] = v;
       this.state.handoffs = trimmed;
     }
-    await writeJsonAtomic(this.stateFile, this.state);
+    await writeJsonAtomic(this.stateFile, this.state, 0o600);
   }
 
   notifyWaiters(handoffId) {
@@ -253,9 +281,15 @@ export class Orchestrator {
     return rec ? structuredClone(rec) : null;
   }
 
-  listHandoffs(limit = 30, projectIdFilter = "") {
+  listHandoffs(limit = 30, projectIdFilter = "", userIdFilter = "", projectPredicate = null) {
+    const userNeedle = String(userIdFilter || "").trim().toLowerCase();
     return Object.values(this.state.handoffs)
-      .filter((r) => !projectIdFilter || r.projectId === projectIdFilter)
+      .filter((r) => {
+        if (projectIdFilter && r.projectId !== projectIdFilter) return false;
+        if (userNeedle && String(r.userId || "").toLowerCase() !== userNeedle) return false;
+        if (typeof projectPredicate === "function" && !projectPredicate(r.projectId)) return false;
+        return true;
+      })
       .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
       .slice(0, limit)
       .map((r) => ({
@@ -263,6 +297,9 @@ export class Orchestrator {
         workflowId: r.workflowId,
         round: r.round,
         projectId: r.projectId,
+        userId: r.userId || "",
+        userSessionId: r.userSessionId || "",
+        harness: r.harness || "agy",
         branch: r.branch,
         status: r.status,
         phase: r.phase,
@@ -319,20 +356,76 @@ export class Orchestrator {
     }
 
     const handoffId = String(input.handoffId || "").trim() || shortId("ho");
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(handoffId) || handoffId.includes("..")) {
+      const err = new Error(`非法 handoffId 格式：${handoffId}`);
+      err.statusCode = 400;
+      err.code = "INVALID_HANDOFF_ID";
+      throw err;
+    }
     const existing = this.getHandoff(handoffId);
     if (existing) {
       return { replay: true, record: existing };
     }
 
+    const userId = String(input.userId || "").trim();
+    const userSessionId = String(input.userSessionId || input.sessionId || "").trim().slice(0, 128);
+    const authScope = String(input.authScope || (userId ? "user" : "global"));
+    const userObj = input._authenticatedUser || (userId ? findUser(this.config, userId) : null);
+
+    if (userId && userObj && !canUserAccessProject(userObj, project)) {
+      const err = new Error(`用户 ${userId} 未被授权操作项目 ${project.id}`);
+      err.statusCode = 403;
+      err.code = "FORBIDDEN_USER_PROJECT_SCOPE";
+      throw err;
+    }
+
+    const requestedHarness = String(input.harness || "").trim();
+    const candidateHarness =
+      requestedHarness || project.harness || userObj?.defaultHarness || this.config.harnesses?.default || "agy";
+    const harnessProfile = resolveHarnessProfile(this.config, candidateHarness);
+    if (!canUserUseHarness(userObj, project, harnessProfile.name)) {
+      const err = new Error(`项目 ${project.id} 或当前用户未授权使用本地 Harness: "${harnessProfile.name}"`);
+      err.statusCode = 403;
+      err.code = "HARNESS_NOT_ALLOWED";
+      throw err;
+    }
+
     const workflowId = String(input.workflowId || "").trim() || handoffId;
-    const wf = this.state.workflows[workflowId] || {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(workflowId) || workflowId.includes("..")) {
+      const err = new Error(`非法 workflowId 格式：${workflowId}`);
+      err.statusCode = 400;
+      err.code = "INVALID_WORKFLOW_ID";
+      throw err;
+    }
+    const wfStateKey = userId ? `${userId}::${workflowId}` : workflowId;
+    const existingWf = this.state.workflows[wfStateKey];
+    if (existingWf && existingWf.projectId && existingWf.projectId !== project.id) {
+      const err = new Error(`workflowId ${workflowId} 已归属其他项目，禁止跨项目复用`);
+      err.statusCode = 403;
+      err.code = "WORKFLOW_PROJECT_MISMATCH";
+      throw err;
+    }
+    const wf = existingWf || {
       projectId: project.id,
+      userId,
       rounds: 0,
       conversationId: "",
+      conversations: {},
       createdAt: new Date().toISOString(),
     };
+    if (!wf.conversations || typeof wf.conversations !== "object") {
+      wf.conversations = {};
+    }
 
-    const maxRounds = Math.max(1, Number(input.maxRounds || project.maxRounds || this.config.runtime?.defaultMaxRounds || 5));
+    const projectMaxRounds = Math.max(1, Number(project.maxRounds || this.config.runtime?.defaultMaxRounds || 5));
+    const requestedMaxRounds = Number(input.maxRounds || projectMaxRounds);
+    const maxRounds = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(requestedMaxRounds) && requestedMaxRounds > 0 ? requestedMaxRounds : projectMaxRounds,
+        projectMaxRounds,
+      ),
+    );
     if (wf.rounds >= maxRounds) {
       const err = new Error(`工作流 ${workflowId} 已达到最大往返轮次限制（${wf.rounds}/${maxRounds}），触发防死循环熔断`);
       err.statusCode = 429;
@@ -340,18 +433,35 @@ export class Orchestrator {
       throw err;
     }
 
+    const expectedCommit = String(input.commit || input.expectedCommit || "").trim();
+    if (expectedCommit && !/^[0-9a-f]{7,40}$/i.test(expectedCommit)) {
+      const err = new Error(`非法 expectedCommit 格式（仅允许 7-40 位十六进制提交哈希）：${expectedCommit}`);
+      err.statusCode = 400;
+      err.code = "INVALID_EXPECTED_COMMIT";
+      throw err;
+    }
+
     wf.rounds += 1;
     wf.updatedAt = new Date().toISOString();
-    this.state.workflows[workflowId] = wf;
+    this.state.workflows[wfStateKey] = wf;
+
+    const resumedConvId =
+      wf.conversations[harnessProfile.name] || (harnessProfile.name === "agy" ? wf.conversationId || "" : "");
 
     const record = {
       handoffId,
       workflowId,
+      workflowScopeKey: wfStateKey,
       round: wf.rounds,
       projectId: project.id,
       projectName: project.name,
+      userId,
+      userSessionId,
+      authScope,
+      harness: harnessProfile.name,
+      harnessKind: harnessProfile.kind,
       branch: String(input.branch || "main").trim(),
-      expectedCommit: String(input.commit || input.expectedCommit || "").trim(),
+      expectedCommit,
       taskType: String(input.taskType || "custom_agent_task").trim(),
       mode: ["auto", "agent", "sync"].includes(input.mode) ? input.mode : "auto",
       resultChannel: input.resultChannel === "git-ref" ? "git-ref" : "http",
@@ -381,8 +491,10 @@ export class Orchestrator {
       error: "",
       worktreePath: "",
       extraWorktrees: [],
-      gitRefs: Array.isArray(input.gitRefs) ? [...input.gitRefs] : [],
-      conversationId: wf.conversationId || "",
+      gitRefs: Array.isArray(input.gitRefs)
+        ? input.gitRefs.map((r) => String(r || "").trim()).filter((r) => /^agy-collab\/[A-Za-z0-9._-]+$/.test(r))
+        : [],
+      conversationId: resumedConvId,
     };
 
     this.state.handoffs[handoffId] = record;
@@ -629,6 +741,7 @@ export class Orchestrator {
     rec.updatedAt = new Date().toISOString();
     await this.saveState();
 
+    const harnessProfile = resolveHarnessProfile(this.config, rec.harness || "agy");
     const { workspace } = await this.adapters.syncBridgeWorkspace({
       home: this.home,
       project,
@@ -636,9 +749,14 @@ export class Orchestrator {
       runScratchDir,
       allowPush: project.allowGitPush,
       peerTargets: peerPreps,
+      harnessProfile,
+      userId: rec.userId,
+      userSessionId: rec.userSessionId,
     });
 
     const prompt = buildAgyPrompt({ record: rec, project, prep, peerPreps, runScratchDir });
+    const promptFile = path.join(runDir, "prompt.md");
+    await writeFileAtomic(promptFile, prompt, 0o600);
     const allWriteDirs = Array.from(new Set([prep.workingDir, ...peerPreps.map((p) => p.workingDir), runScratchDir]));
     const allRepoDirs = Array.from(
       new Set([
@@ -651,6 +769,10 @@ export class Orchestrator {
     );
     const extraEnv = {
       AGY_BRIDGE_LOCAL_SESSION: "1",
+      AGY_BRIDGE_HARNESS: harnessProfile.name,
+      AGY_BRIDGE_HARNESS_KIND: harnessProfile.kind,
+      AGY_BRIDGE_USER: rec.userId || "",
+      AGY_BRIDGE_USER_SESSION: rec.userSessionId || "",
       AGY_BRIDGE_GUARD_WRITE_ROOTS: JSON.stringify(allWriteDirs),
       AGY_BRIDGE_GUARD_DENY: JSON.stringify(this.config.security?.deniedReadRoots || []),
       AGY_BRIDGE_ALLOW_PUSH: project.allowGitPush ? "1" : "0",
@@ -661,15 +783,16 @@ export class Orchestrator {
     await this.saveState();
 
     this.logger?.info?.(
-      `[${handoffId}] 开始通过代理执行本地 agy（项目 ${project.id}${changedProjects.length ? `，变更仓: ${changedProjects.join(",")}` : ""}，第 ${rec.round} 轮）`,
+      `[${handoffId}] 开始执行本地 Harness=${harnessProfile.name}${rec.userId ? `（用户 ${rec.userId}）` : ""}（项目 ${project.id}${changedProjects.length ? `，变更仓: ${changedProjects.join(",")}` : ""}，第 ${rec.round} 轮）`,
     );
 
     // 若同 workflow 续聊复用了上一轮 conversationId，临时补齐已被 --ack 清理的历史轮次空 scratch 目录，
-    // 防止 agy 恢复会话句柄时因历史 CWD 不存在导致 run_command 报 no such directory；执行完立即移除空壳。
+    // 防止恢复会话句柄时因历史 CWD 不存在导致 run_command 报 no such directory；执行完立即移除空壳。
     const tempCompatDirs = [];
     if (rec.conversationId) {
       for (const prev of Object.values(this.state.handoffs)) {
-        if (!prev || prev.handoffId === handoffId || prev.workflowId !== rec.workflowId) continue;
+        if (!prev || prev.handoffId === handoffId) continue;
+        if ((prev.workflowScopeKey || prev.workflowId) !== (rec.workflowScopeKey || rec.workflowId)) continue;
         const prevScratch = path.join(this.runsDir, prev.handoffId, "scratch");
         if (!fs.existsSync(prevScratch)) {
           await ensureDir(prevScratch).catch(() => {});
@@ -680,17 +803,37 @@ export class Orchestrator {
 
     let agyRes;
     try {
-      agyRes = await this.adapters.runAgy({
-        config: this.config,
-        cwd: workspace,
-        task: prompt,
-        conversationId: rec.conversationId,
-        repoPaths: allRepoDirs,
-        sandbox: typeof project.sandbox === "boolean" ? project.sandbox : undefined,
-        extraEnv,
-        signal,
-        logger: this.logger,
-      });
+      if (this._hasCustomRunAgy && harnessProfile.kind === "agy") {
+        agyRes = await this.adapters.runAgy({
+          config: this.config,
+          cwd: workspace,
+          task: prompt,
+          conversationId: rec.conversationId,
+          repoPaths: allRepoDirs,
+          sandbox: typeof project.sandbox === "boolean" ? project.sandbox : undefined,
+          extraEnv,
+          signal,
+          logger: this.logger,
+        });
+      } else {
+        agyRes = await this.adapters.runHarness({
+          config: this.config,
+          harness: harnessProfile.name,
+          cwd: workspace,
+          task: prompt,
+          promptFile,
+          repoDir: prep.workingDir,
+          scratchDir: runScratchDir,
+          handoffId,
+          userId: rec.userId,
+          conversationId: rec.conversationId,
+          repoPaths: allRepoDirs,
+          sandbox: typeof project.sandbox === "boolean" ? project.sandbox : undefined,
+          extraEnv,
+          signal,
+          logger: this.logger,
+        });
+      }
     } catch (err) {
       agyRes = {
         ok: false,
@@ -719,8 +862,13 @@ export class Orchestrator {
 
     if (agyRes.conversationId) {
       rec.conversationId = agyRes.conversationId;
-      if (this.state.workflows[rec.workflowId]) {
-        this.state.workflows[rec.workflowId].conversationId = agyRes.conversationId;
+      const wfKey = rec.workflowScopeKey || rec.workflowId;
+      if (this.state.workflows[wfKey]) {
+        this.state.workflows[wfKey].conversationId = agyRes.conversationId;
+        if (!this.state.workflows[wfKey].conversations) {
+          this.state.workflows[wfKey].conversations = {};
+        }
+        this.state.workflows[wfKey].conversations[harnessProfile.name] = agyRes.conversationId;
       }
     }
 
@@ -864,6 +1012,9 @@ export class Orchestrator {
       workflowId: rec.workflowId,
       round: rec.round,
       projectId: rec.projectId,
+      userId: rec.userId || "",
+      userSessionId: rec.userSessionId || "",
+      harness: rec.harness || "agy",
       status: rec.status,
       durationMs: agyRes.durationMs,
       beforeHead: rec.beforeHead,
@@ -894,6 +1045,9 @@ export class Orchestrator {
           workflowId: rec.workflowId,
           round: rec.round,
           projectId: rec.projectId,
+          userId: rec.userId || "",
+          userSessionId: rec.userSessionId || "",
+          harness: rec.harness || "agy",
           branch: rec.branch,
           status: rec.status,
           summary: rec.summary,
@@ -1026,9 +1180,42 @@ export class Orchestrator {
         if (!reqData || !reqData.handoffId) continue;
         if (this.state.handoffs[reqData.handoffId]) continue;
 
+        const claimedUser = String(reqData.userId || "").trim();
+        const requireUser = Boolean(this.config.security?.requireUserAuth || project.requireUserAuth);
+        let authScope = "global";
+        let authenticatedUser = null;
+
+        if (claimedUser) {
+          const user = findUser(this.config, claimedUser);
+          const sig = String(reqData.userSignature || "").trim();
+          const ts = String(reqData.userTimestamp || "").trim();
+          const projId = String(reqData.projectId || project.id);
+          const br = String(reqData.branch || "main");
+          const cm = String(reqData.commit || "");
+          const canonical = `GIT_REF\n${reqData.handoffId}\n${projId}\n${br}\n${cm}\nuser:${claimedUser}\nts:${ts}`;
+          const expected = user?.key ? signCanonical(user.key, canonical) : "";
+          const sigOk =
+            /^\d{9,12}$/.test(ts) &&
+            Boolean(user && user.enabled !== false && expected && sig) &&
+            Buffer.byteLength(sig) === Buffer.byteLength(expected) &&
+            crypto.timingSafeEqual(Buffer.from(sig, "utf8"), Buffer.from(expected, "utf8"));
+          if (!sigOk || !canUserAccessProject(user, project)) {
+            this.logger?.warn?.(`拒绝未通过用户密钥验签的 git-ref 请求 ${item.refName} (user=${claimedUser})`);
+            continue;
+          }
+          authScope = "user";
+          authenticatedUser = user;
+        } else if (requireUser) {
+          this.logger?.warn?.(`拒绝缺少用户签名的 git-ref 请求 ${item.refName} (requireUserAuth=true)`);
+          continue;
+        }
+
         await this.dispatchHandoff({
           ...reqData,
           projectId: reqData.projectId || project.id,
+          userId: authenticatedUser ? authenticatedUser.id : "",
+          authScope,
+          _authenticatedUser: authenticatedUser,
           resultChannel: "git-ref",
           gitRefs: [item.refName],
         }).catch((err) => {

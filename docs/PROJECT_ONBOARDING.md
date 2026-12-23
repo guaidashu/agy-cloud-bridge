@@ -103,7 +103,11 @@ node /path/to/agy-cloud-bridge/src/cli.js enroll /path/to/my-web --group my-app 
 | `--branches "main,feat/*"` | 允许云端协同触发的分支白名单，逗号分隔 |
 | `--fast-paths "regex1,regex2"` | 命中的变更文件只执行零 Token `git pull`，不唤醒本地 `agy` |
 | `--local-marker <relPath>` | 本机环境标记文件名（默认 `.agy-local`，自动写入 `.gitignore`） |
-| `--dirty-policy safe-block\|worktree` | 本地有未提交改动时的 Pre-flight 策略：`safe-block` 安全阻断（默认），`worktree` 自动开临时工作树 |
+| `--dirty-policy safe-block\|auto-stash\|worktree` | 本地有未提交改动时的 Pre-flight 策略：`safe-block` 安全阻断（默认），`auto-stash` 自动暂存，`worktree` 自动开临时工作树 |
+| `--harness <name>` | 指定该项目默认使用的本地 Harness（如 `agy`、`claude`、`codex`、`gemini` 或自定义名称） |
+| `--allowed-harnesses "agy,claude"` | 限制该项目允许云端调度的本地 Harness 白名单 |
+| `--require-user-auth` | 开启强制多用户独立密钥验签（`.agents/bridge.json` 不写入共享 `projectToken`，必须通过云端 `current_user*` 用户密钥签名） |
+| `--allowed-users "alice,bob"` | 限制允许触发该项目的云端用户 ID 白名单 |
 | `--allow-push` / `--no-push` | 是否允许被唤醒的本地 `agy` 提交并 `git push` 修复（默认允许） |
 | `--max-rounds <n>` | 同一 `workflow` 云端⇄本机最大往返轮次熔断值（默认 `5`） |
 | `--context "<text>"` | 注入给云端/本机规则的项目启动、端口与验证约定说明 |
@@ -124,8 +128,9 @@ node /path/to/agy-cloud-bridge/src/cli.js enroll /path/to/my-web --group my-app 
 | `.agents/skills/cloud-local-handoff/SKILL.md` | ✅ 提交推送 | 云端 Agent 调用 `handoff.sh` 的标准指南与退出码说明 |
 | `.agents/skills/cloud-local-handoff/scripts/handoff.sh` | ✅ 提交推送 | 零环境变量双运行时（`python3` / `node`）派发客户端 |
 | `AGENTS.md` | ✅ 提交推送 | 追加或幂等更新 `<!-- AGY_CLOUD_BRIDGE_START -->` 协同入口说明 |
-| `.gitignore` | ✅ 提交推送 | 幂等追加 `.agy-local`（或自定义的 `--local-marker` 路径） |
+| `.gitignore` | ✅ 提交推送 | 幂等追加 `.agy-local`、`current_user*` 与 `.agents/current_user*` |
 | `.agy-local` | ❌ **仅存本机** | 本机环境标记文件；因被 `.gitignore` 忽略，永远不会被推送到远端 Git |
+| `.agents/current_user.<session>.<user>.json` | ❌ **仅存云端会话** | 多用户云端开发时由 `handoff.sh user-init`（或会话启动器）生成的用户独立签名密钥文件（`0600`，被 `.gitignore` 忽略） |
 
 ### 三层防误触防递归 + 双层工作区卫生保护
 

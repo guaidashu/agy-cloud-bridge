@@ -59,6 +59,65 @@ export function generateProjectToken() {
   return `proj_${crypto.randomBytes(24).toString("hex")}`;
 }
 
+export function generateUserKey() {
+  return `usr_${crypto.randomBytes(24).toString("hex")}`;
+}
+
+export const USER_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
+export const HARNESS_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+export const VALID_HARNESS_KINDS = new Set(["agy", "claude", "codex", "gemini", "custom"]);
+
+export function normalizeUserId(raw) {
+  const cleaned = String(raw ?? "").trim();
+  if (!cleaned || !USER_ID_REGEX.test(cleaned) || cleaned.includes("..")) {
+    throw new Error(`userId 不合法（仅允许 1-64 位字母、数字、._@-，且不能含 ..）：${raw}`);
+  }
+  return cleaned;
+}
+
+export function normalizeHarnessProfile(name, profile = {}) {
+  const cleanName = String(name || "").trim();
+  const inferredKind = VALID_HARNESS_KINDS.has(cleanName.toLowerCase()) ? cleanName.toLowerCase() : "custom";
+  const kind = String(profile?.kind || inferredKind).trim().toLowerCase();
+  return {
+    kind,
+    launcher: String(profile?.launcher || "").trim(),
+    requireProxy: Boolean(profile?.requireProxy),
+    binary: String(profile?.binary || "").trim(),
+    command: String(profile?.command || "").trim(),
+    model: String(profile?.model || "").trim(),
+    effort: String(profile?.effort || "").trim(),
+    mode: String(profile?.mode || "").trim(),
+    sandbox: typeof profile?.sandbox === "boolean" ? profile.sandbox : false,
+    dangerouslySkipPermissions:
+      typeof profile?.dangerouslySkipPermissions === "boolean" ? profile.dangerouslySkipPermissions : true,
+    timeoutMs: Number(profile?.timeoutMs) > 0 ? Number(profile.timeoutMs) : 15 * 60 * 1000,
+    promptMode: String(profile?.promptMode || "auto").trim(),
+    args: Array.isArray(profile?.args) ? profile.args.map(String) : [],
+    extraArgs: Array.isArray(profile?.extraArgs) ? profile.extraArgs.map(String) : [],
+    env: profile?.env && typeof profile.env === "object" ? { ...profile.env } : {},
+  };
+}
+
+export function normalizeUser(user = {}, fallbackId = "") {
+  const id = String(user?.id || fallbackId || "").trim();
+  return {
+    id,
+    name: String(user?.name || user?.displayName || id).trim(),
+    key: String(user?.key || user?.userKey || user?.signingKey || "").trim(),
+    enabled: user?.enabled !== false,
+    role: user?.role === "admin" ? "admin" : "member",
+    allowedProjects:
+      Array.isArray(user?.allowedProjects) && user.allowedProjects.length > 0
+        ? user.allowedProjects.map(String).filter(Boolean)
+        : ["*"],
+    allowedHarnesses: Array.isArray(user?.allowedHarnesses) ? user.allowedHarnesses.map(String).filter(Boolean) : [],
+    defaultHarness: String(user?.defaultHarness || user?.harness || "").trim(),
+    createdAt: String(user?.createdAt || new Date().toISOString()),
+    updatedAt: String(user?.updatedAt || new Date().toISOString()),
+  };
+}
+
 export const VALID_DIRTY_POLICIES = new Set(["safe-block", "auto-stash", "worktree"]);
 
 export function normalizeDirtyPolicy(value, fallback = "safe-block") {
@@ -88,6 +147,12 @@ export function normalizeProject(project = {}, defaultDirtyPolicy = "safe-block"
     dirtyPolicy: normalizeDirtyPolicy(project.dirtyPolicy, defaultDirtyPolicy),
     allowGitPush: project.allowGitPush !== false,
     sandbox: typeof project.sandbox === "boolean" ? project.sandbox : null,
+    harness: String(project.harness || "").trim(),
+    allowedHarnesses: Array.isArray(project.allowedHarnesses)
+      ? project.allowedHarnesses.map(String).filter(Boolean)
+      : [],
+    requireUserAuth: Boolean(project.requireUserAuth),
+    allowedUsers: Array.isArray(project.allowedUsers) ? project.allowedUsers.map(String).filter(Boolean) : [],
     maxRounds: Math.max(1, Number(project.maxRounds) || 5),
     fastPaths: Array.isArray(project.fastPaths) ? project.fastPaths.map(String).filter(Boolean) : [],
     localMarkerFile: normalizeLocalMarkerFile(project.localMarkerFile),
@@ -107,6 +172,37 @@ export function normalizeConfig(raw = {}) {
     "safe-block",
   );
   merged.runtime.defaultDirtyPolicy = defaultDirtyPolicy;
+
+  const rawHarnesses = raw?.harnesses && typeof raw.harnesses === "object" ? raw.harnesses : {};
+  const normalizedProfiles = {};
+  if (rawHarnesses.profiles && typeof rawHarnesses.profiles === "object") {
+    for (const [hName, hVal] of Object.entries(rawHarnesses.profiles)) {
+      const cleanHName = String(hName || "").trim();
+      if (!cleanHName) continue;
+      normalizedProfiles[cleanHName] = normalizeHarnessProfile(cleanHName, hVal);
+    }
+  }
+  merged.harnesses = {
+    default: String(rawHarnesses.default || merged.harnesses?.default || "agy").trim() || "agy",
+    profiles: normalizedProfiles,
+  };
+
+  const normalizedUsers = {};
+  if (Array.isArray(raw?.users)) {
+    for (const item of raw.users) {
+      if (!item?.id) continue;
+      const u = normalizeUser(item, item.id);
+      normalizedUsers[u.id] = u;
+    }
+  } else if (raw?.users && typeof raw.users === "object") {
+    for (const [uKey, uVal] of Object.entries(raw.users)) {
+      if (!uVal || typeof uVal !== "object") continue;
+      const u = normalizeUser(uVal, uKey);
+      if (u.id) normalizedUsers[u.id] = u;
+    }
+  }
+  merged.users = normalizedUsers;
+
   merged.projects = Array.isArray(merged.projects)
     ? merged.projects.map((p) => normalizeProject(p, defaultDirtyPolicy))
     : [];
@@ -291,6 +387,138 @@ export function removeProject(config, id) {
   return removed;
 }
 
+export function findUser(config, userId) {
+  const raw = String(userId || "").trim();
+  if (!raw) return null;
+  const users = config?.users && typeof config.users === "object" ? config.users : {};
+  if (users[raw]) return users[raw];
+  const needle = raw.toLowerCase();
+  for (const [k, u] of Object.entries(users)) {
+    if (k.toLowerCase() === needle || String(u?.id || "").toLowerCase() === needle) {
+      return u;
+    }
+  }
+  return null;
+}
+
+export function addUser(config, input = {}) {
+  const id = normalizeUserId(input.id || input.userId);
+  if (!config.users || typeof config.users !== "object") config.users = {};
+  const existing = findUser(config, id);
+  if (existing && !input.upsert) {
+    throw new Error(`用户已存在：${id}`);
+  }
+  const now = new Date().toISOString();
+  const user = normalizeUser(
+    {
+      ...(existing || {}),
+      ...input,
+      id,
+      key: String(input.key || existing?.key || generateUserKey()).trim(),
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    },
+    id,
+  );
+  config.users[id] = user;
+  return user;
+}
+
+export function rotateUserKey(config, userId) {
+  const user = findUser(config, userId);
+  if (!user) throw new Error(`用户不存在：${userId}`);
+  user.key = generateUserKey();
+  user.updatedAt = new Date().toISOString();
+  return user;
+}
+
+export function removeUser(config, userId) {
+  const user = findUser(config, userId);
+  if (!user) throw new Error(`用户不存在：${userId}`);
+  delete config.users[user.id];
+  return user;
+}
+
+export function canUserAccessProject(user, project) {
+  if (!user || user.enabled === false || !project) return false;
+  if (user.role === "admin") return true;
+
+  if (Array.isArray(project.allowedUsers) && project.allowedUsers.length > 0) {
+    const uLower = String(user.id || "").toLowerCase();
+    const inProjList = project.allowedUsers.some((entry) => {
+      const e = String(entry || "").trim().toLowerCase();
+      return e === "*" || e === uLower;
+    });
+    if (!inProjList) return false;
+  }
+
+  const allowed = Array.isArray(user.allowedProjects) && user.allowedProjects.length > 0 ? user.allowedProjects : ["*"];
+  const pIdLower = String(project.id || "").toLowerCase();
+  const pGroupLower = String(project.group || "").toLowerCase();
+  return allowed.some((entry) => {
+    const e = String(entry || "").trim().toLowerCase();
+    if (!e) return false;
+    if (e === "*" || e === pIdLower) return true;
+    if (pGroupLower && e === `group:${pGroupLower}`) return true;
+    return matchesGlob(pIdLower, e);
+  });
+}
+
+export function canUserUseHarness(user, project, harnessName) {
+  const target = String(harnessName || "agy").trim().toLowerCase();
+  if (Array.isArray(project?.allowedHarnesses) && project.allowedHarnesses.length > 0) {
+    const okProj = project.allowedHarnesses.some((h) => {
+      const norm = String(h || "").trim().toLowerCase();
+      return norm === "*" || norm === target;
+    });
+    if (!okProj) return false;
+  }
+  if (user && user.role !== "admin" && Array.isArray(user.allowedHarnesses) && user.allowedHarnesses.length > 0) {
+    const okUser = user.allowedHarnesses.some((h) => {
+      const norm = String(h || "").trim().toLowerCase();
+      return norm === "*" || norm === target;
+    });
+    if (!okUser) return false;
+  }
+  return true;
+}
+
+export function addHarnessProfile(config, name, input = {}) {
+  const cleanName = String(name || "").trim();
+  if (!cleanName || !HARNESS_NAME_REGEX.test(cleanName)) {
+    throw new Error(`Harness 名称不合法（仅允许 1-48 位字母、数字、._-）：${name}`);
+  }
+  if (!config.harnesses || typeof config.harnesses !== "object") {
+    config.harnesses = { default: "agy", profiles: {} };
+  }
+  if (!config.harnesses.profiles || typeof config.harnesses.profiles !== "object") {
+    config.harnesses.profiles = {};
+  }
+  const profile = normalizeHarnessProfile(cleanName, input);
+  if (!VALID_HARNESS_KINDS.has(profile.kind)) {
+    throw new Error(`不支持的 Harness kind: ${profile.kind}（可选：agy | claude | codex | gemini | custom）`);
+  }
+  if (profile.kind === "custom" && !profile.command && !profile.binary) {
+    throw new Error(`自定义 Harness "${cleanName}" (kind=custom) 必须指定 --command 或 --binary`);
+  }
+  config.harnesses.profiles[cleanName] = profile;
+  return { name: cleanName, ...profile };
+}
+
+export function removeHarnessProfile(config, name) {
+  const cleanName = String(name || "").trim();
+  const profiles = config?.harnesses?.profiles || {};
+  if (!profiles[cleanName]) {
+    throw new Error(`未找到已登记的 Harness 配置：${cleanName}`);
+  }
+  const removed = profiles[cleanName];
+  delete profiles[cleanName];
+  if (config.harnesses.default === cleanName) {
+    config.harnesses.default = "agy";
+  }
+  return { name: cleanName, ...removed };
+}
+
 const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
 const VALID_MODES = new Set(["", "plan", "accept-edits", "auto"]);
 
@@ -312,6 +540,29 @@ export function validateConfig(config) {
   const rootDirty = config?.runtime?.defaultDirtyPolicy || "safe-block";
   if (!VALID_DIRTY_POLICIES.has(rootDirty)) {
     errors.push(`runtime.defaultDirtyPolicy 只能是 safe-block、auto-stash 或 worktree（当前：${rootDirty}）`);
+  }
+  for (const [hName, hProf] of Object.entries(config?.harnesses?.profiles || {})) {
+    if (!HARNESS_NAME_REGEX.test(hName)) {
+      errors.push(`harnesses.profiles 名称不合法：${hName}`);
+    }
+    if (!VALID_HARNESS_KINDS.has(hProf?.kind)) {
+      errors.push(`Harness ${hName} 的 kind 不合法：${hProf?.kind}`);
+    }
+    if (hProf?.requireProxy === true && !hProf?.launcher) {
+      errors.push(`Harness ${hName} 开启了 requireProxy=true 但未配置 launcher`);
+    }
+    if (hProf?.kind === "custom" && !hProf?.command && !hProf?.binary) {
+      errors.push(`Harness ${hName} (kind=custom) 缺少 command 或 binary`);
+    }
+  }
+  for (const [uKey, uVal] of Object.entries(config?.users || {})) {
+    const uid = uVal?.id || uKey;
+    if (!USER_ID_REGEX.test(uid) || uid.includes("..")) {
+      errors.push(`用户 id 不合法：${uid}`);
+    }
+    if (uVal?.enabled !== false && (!uVal?.key || String(uVal.key).length < 16)) {
+      errors.push(`用户 ${uid} 的签名密钥长度不足（至少 16 字符）`);
+    }
   }
   const ids = new Set();
   for (const p of config.projects || []) {

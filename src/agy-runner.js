@@ -190,7 +190,9 @@ export function normalizeAgyEvent(raw) {
 
 export function extractStructuredResult(text) {
   const source = String(text || "");
-  const markerMatch = /<<<AGY_RESULT_JSON>>>\s*([\s\S]*?)\s*<<<END_AGY_RESULT_JSON>>>/.exec(source);
+  const markerMatch =
+    /<<<AGY_RESULT_JSON>>>\s*([\s\S]*?)\s*<<<END_AGY_RESULT_JSON>>>/.exec(source) ||
+    /<<<BRIDGE_RESULT_JSON>>>\s*([\s\S]*?)\s*<<<END_BRIDGE_RESULT_JSON>>>/.exec(source);
   if (!markerMatch) return null;
 
   let jsonCandidate = markerMatch[1].trim();

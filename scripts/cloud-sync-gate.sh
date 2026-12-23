@@ -173,7 +173,8 @@ for r in repos:
 
     rhash = repo_hash(r)
     init_file = os.path.join(gate_dir, f"init-{conv_id}-{rhash}")
-    attempted_file = os.path.join(gate_dir, f"attempted-{rhash}")
+    conv_attempted_file = os.path.join(gate_dir, f"attempted-{conv_id}-{rhash}")
+    attempted_file = conv_attempted_file if os.path.isfile(conv_attempted_file) else os.path.join(gate_dir, f"attempted-{rhash}")
     init_head = open(init_file, "r", encoding="utf-8").read().strip() if os.path.isfile(init_file) else ""
     attempted_head = open(attempted_file, "r", encoding="utf-8").read().strip() if os.path.isfile(attempted_file) else ""
 
@@ -336,7 +337,8 @@ for (const r of repos) {
   }
   const rhash = repoHash(r);
   const initFile = path.join(gateDir, `init-${convId}-${rhash}`);
-  const attFile = path.join(gateDir, `attempted-${rhash}`);
+  const convAttFile = path.join(gateDir, `attempted-${convId}-${rhash}`);
+  const attFile = fs.existsSync(convAttFile) ? convAttFile : path.join(gateDir, `attempted-${rhash}`);
   const initHead = fs.existsSync(initFile) ? fs.readFileSync(initFile, "utf8").trim() : "";
   const attHead = fs.existsSync(attFile) ? fs.readFileSync(attFile, "utf8").trim() : "";
   if (!initHead) {

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { checkAgyRunner } from "./agy-runner.js";
 import {
+  addHarnessProfile,
   addProject,
+  addUser,
   configPath,
   findProject,
   generateProjectToken,
@@ -11,20 +12,24 @@ import {
   loadConfig,
   loadSecret,
   normalizeLocalMarkerFile,
+  removeHarnessProfile,
   removeProject,
+  removeUser,
   resolveHome,
   rotateProjectToken,
+  rotateUserKey,
   saveConfig,
   secretPath,
   slugify,
   validateConfig,
 } from "./config.js";
 import { inspectRepo } from "./git-sync.js";
+import { checkHarnessRunner, resolveHarnessProfile } from "./harness-runner.js";
 import { createLogger } from "./logger.js";
 import { Orchestrator } from "./orchestrator.js";
 import { createBridgeServer } from "./server.js";
 import { checkGithubRepoPublic, writeRepoBridgeFiles } from "./templates.js";
-import { expandPath } from "./util.js";
+import { expandPath, writeJsonAtomic } from "./util.js";
 
 function parseArgs(argv) {
   const positionals = [];
@@ -53,21 +58,39 @@ function parseArgs(argv) {
 }
 
 function printUsage() {
-  console.log(`agy-cloud-bridge — 通用云端 ⇄ 本地 Antigravity (agy) 协同网关
+  console.log(`agy-cloud-bridge — 通用云端 ⇄ 本地多 Harness / 多用户独立验签协同网关
 
 用法:
   node src/cli.js init [--force] [--runs-dir <dir>] [--worktrees-dir <dir>]
   node src/cli.js start
   node src/cli.js doctor [--skip-proxy]
-  node src/cli.js enroll <repoPath> [--id <id>] [--name <name>] [--group <group>] [--bridge-url <https://...>] [--channel http|git-ref] [--remote <owner/repo>] [--branches "main,feat/*"] [--fast-paths "regex1,regex2"] [--local-marker <relPath>] [--dirty-policy safe-block|auto-stash|worktree] [--allow-push] [--no-push] [--context "..."] [--rotate-token] [--allow-public-repo]
+  node src/cli.js enroll <repoPath> [--id <id>] [--name <name>] [--group <group>] [--bridge-url <https://...>] [--channel http|git-ref] [--remote <owner/repo>] [--branches "main,feat/*"] [--fast-paths "regex1,regex2"] [--local-marker <relPath>] [--dirty-policy safe-block|auto-stash|worktree] [--harness <name>] [--allowed-harnesses "agy,claude"] [--require-user-auth] [--allowed-users "u1,u2"] [--allow-push] [--no-push] [--context "..."] [--rotate-token] [--allow-public-repo]
   node src/cli.js sync-templates [--id <id>] [--bridge-url <https://...>] [--channel http|git-ref] [--local-marker <relPath>]
-  node src/cli.js project add <id> --path <repoPath> [--local-marker <relPath>] [...]
+  node src/cli.js project add <id> --path <repoPath> [--harness <name>] [--allowed-harnesses "agy,claude"] [--require-user-auth] [--allowed-users "u1,u2"] [...]
   node src/cli.js project rotate-token <id>
   node src/cli.js project list
   node src/cli.js project rm <id>
+  node src/cli.js harness list
+  node src/cli.js harness add <name> [--kind agy|claude|codex|gemini|custom] [--command <cmd>] [--binary <bin>] [--args-json '["..."]'] [--prompt-mode auto|stdin|arg|file] [--model <m>] [--launcher <path>] [--require-proxy]
+  node src/cli.js harness set-default <name>
+  node src/cli.js harness rm <name>
+  node src/cli.js user add <userId> [--name <displayName>] [--projects "p1,p2|*"] [--harnesses "agy,claude"] [--default-harness <name>] [--role member|admin] [--write-user-file <path>] [--show-key]
+  node src/cli.js user rotate-key <userId> [--write-user-file <path>] [--show-key]
+  node src/cli.js user list
+  node src/cli.js user rm <userId>
+  node src/cli.js user require-auth <on|off>
   node src/cli.js status
   node src/cli.js cleanup [--hours 24]
 `);
+}
+
+function splitCsvFlag(val) {
+  if (val === undefined || val === false) return undefined;
+  if (val === true || val === "") return [];
+  return String(val)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 async function cmdInit(flags) {
@@ -104,7 +127,11 @@ async function cmdProject(subArgs, flags) {
     for (const p of config.projects) {
       console.log(`- ${p.id} (${p.name})${p.group ? ` [group=${p.group}]` : ""}`);
       console.log(`  path: ${p.repoPath}`);
-      console.log(`  remoteMatch: ${p.remoteMatch || "-"} | branches: ${p.allowedBranches.join(", ")} | dirtyPolicy: ${p.dirtyPolicy} | allowGitPush: ${p.allowGitPush} | token: ${p.token ? "已配置(masked)" : "未配置"}`);
+      console.log(
+        `  remoteMatch: ${p.remoteMatch || "-"} | branches: ${p.allowedBranches.join(", ")} | dirtyPolicy: ${p.dirtyPolicy} | allowGitPush: ${p.allowGitPush} | harness: ${p.harness || `(默认:${config.harnesses?.default || "agy"})`} | requireUserAuth: ${Boolean(p.requireUserAuth)} | token: ${p.token ? "已配置(masked)" : "未配置"}`,
+      );
+      if (p.allowedHarnesses?.length) console.log(`  allowedHarnesses: ${p.allowedHarnesses.join(", ")}`);
+      if (p.allowedUsers?.length) console.log(`  allowedUsers: ${p.allowedUsers.join(", ")}`);
       if (p.fastPaths.length) console.log(`  fastPaths: ${p.fastPaths.join(", ")}`);
     }
     return;
@@ -156,6 +183,10 @@ async function cmdProject(subArgs, flags) {
       dirtyPolicy: flags["dirty-policy"] || config.runtime?.defaultDirtyPolicy || "safe-block",
       allowGitPush: flags["no-push"] ? false : true,
       sandbox: flags["no-sandbox"] ? false : flags.sandbox ? true : null,
+      harness: flags.harness ? String(flags.harness).trim() : "",
+      allowedHarnesses: splitCsvFlag(flags["allowed-harnesses"]) || [],
+      requireUserAuth: flags["no-require-user-auth"] ? false : Boolean(flags["require-user-auth"]),
+      allowedUsers: splitCsvFlag(flags["allowed-users"]) || [],
       maxRounds: flags["max-rounds"] ? Number(flags["max-rounds"]) : 5,
       fastPaths,
       localMarkerFile: flags["local-marker"] !== undefined ? normalizeLocalMarkerFile(flags["local-marker"]) : undefined,
@@ -230,6 +261,11 @@ async function cmdEnroll(subArgs, flags) {
     else if (flags["allow-push"]) project.allowGitPush = true;
     if (flags["no-sandbox"]) project.sandbox = false;
     else if (flags.sandbox) project.sandbox = true;
+    if (flags.harness !== undefined) project.harness = String(flags.harness || "").trim();
+    if (flags["allowed-harnesses"] !== undefined) project.allowedHarnesses = splitCsvFlag(flags["allowed-harnesses"]) || [];
+    if (flags["require-user-auth"]) project.requireUserAuth = true;
+    else if (flags["no-require-user-auth"]) project.requireUserAuth = false;
+    if (flags["allowed-users"] !== undefined) project.allowedUsers = splitCsvFlag(flags["allowed-users"]) || [];
     if (flags["max-rounds"]) project.maxRounds = Math.max(1, Number(flags["max-rounds"]));
     if (fastPaths !== undefined) project.fastPaths = fastPaths;
     if (flags["local-marker"] !== undefined) project.localMarkerFile = normalizeLocalMarkerFile(flags["local-marker"]);
@@ -249,6 +285,10 @@ async function cmdEnroll(subArgs, flags) {
       dirtyPolicy: flags["dirty-policy"] || config.runtime?.defaultDirtyPolicy || "safe-block",
       allowGitPush: flags["no-push"] ? false : true,
       sandbox: flags["no-sandbox"] ? false : flags.sandbox ? true : null,
+      harness: flags.harness ? String(flags.harness).trim() : "",
+      allowedHarnesses: splitCsvFlag(flags["allowed-harnesses"]) || [],
+      requireUserAuth: flags["no-require-user-auth"] ? false : Boolean(flags["require-user-auth"]),
+      allowedUsers: splitCsvFlag(flags["allowed-users"]) || [],
       maxRounds: flags["max-rounds"] ? Number(flags["max-rounds"]) : 5,
       fastPaths: fastPaths || [],
       localMarkerFile: flags["local-marker"] !== undefined ? normalizeLocalMarkerFile(flags["local-marker"]) : undefined,
@@ -268,8 +308,11 @@ async function cmdEnroll(subArgs, flags) {
   const written = await writeRepoBridgeFiles({ repoPath: project.repoPath, bridgeUrl, project });
 
   console.log(`已接入项目: ${project.id} (${project.repoPath})`);
+  const authLabel = project.requireUserAuth
+    ? "强制多用户独立密钥验签 (requireUserAuth=true，未写入共享 projectToken)"
+    : "独立项目令牌已写入 .agents/bridge.json（不回显明文，同时支持 current_user* 多用户签名）";
   console.log(
-    `通道: ${project.defaultChannel} | 网关域名: ${bridgeUrl || "(未设置，仅 git-ref 通道或稍后通过 sync-templates --bridge-url 补充)"} | 独立项目令牌: 已写入 .agents/bridge.json（不回显明文）`,
+    `通道: ${project.defaultChannel} | 默认 Harness: ${project.harness || config.harnesses?.default || "agy"} | 网关域名: ${bridgeUrl || "(未设置，仅 git-ref 通道或稍后通过 sync-templates --bridge-url 补充)"} | 鉴权: ${authLabel}`,
   );
   if (!bridgeUrl && project.defaultChannel !== "git-ref") {
     console.log(
@@ -319,6 +362,204 @@ async function cmdSyncTemplates(flags) {
   await saveConfig(config, home);
 }
 
+async function cmdHarness(subArgs, flags) {
+  const sub = subArgs[0] || "list";
+  const { home, config } = await loadConfig({ home: flags.home });
+
+  if (sub === "list") {
+    const defName = config.harnesses?.default || "agy";
+    const profiles = config.harnesses?.profiles || {};
+    console.log(`默认本地 Harness: ${defName}`);
+    console.log(`内置标准预设: agy, claude, codex, gemini`);
+    const entries = Object.entries(profiles);
+    if (entries.length === 0) {
+      console.log("自定义 Harness Profile: (暂无，内置预设可直接通过 --harness <agy|claude|codex|gemini> 调用)");
+      return;
+    }
+    console.log("已配置的 Harness Profiles:");
+    for (const [name, p] of entries) {
+      const cmdOrBin = p.command || p.binary || `(预设默认:${p.kind})`;
+      console.log(
+        `- ${name}${name === defName ? " [default]" : ""}: kind=${p.kind} | exec=${cmdOrBin} | promptMode=${p.promptMode || "auto"}${p.model ? ` | model=${p.model}` : ""}${p.launcher ? ` | launcher=${p.launcher}` : ""}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "set-default") {
+    const name = subArgs[1];
+    if (!name) throw new Error("用法: harness set-default <name>");
+    resolveHarnessProfile(config, name);
+    config.harnesses.default = String(name).trim();
+    await saveConfig(config, home);
+    console.log(`已将全局默认本地 Harness 设为: ${config.harnesses.default}`);
+    return;
+  }
+
+  if (sub === "add") {
+    const name = subArgs[1] || flags.name;
+    if (!name) {
+      throw new Error("用法: harness add <name> [--kind agy|claude|codex|gemini|custom] [--command <cmd>] [--args-json '[\"...\"]']");
+    }
+    let argsList = [];
+    if (flags["args-json"]) {
+      const parsed = JSON.parse(String(flags["args-json"]));
+      if (!Array.isArray(parsed)) throw new Error("--args-json 必须是 JSON 字符串数组");
+      argsList = parsed.map(String);
+    }
+    let extraArgsList = [];
+    if (flags["extra-args-json"]) {
+      const parsed = JSON.parse(String(flags["extra-args-json"]));
+      if (!Array.isArray(parsed)) throw new Error("--extra-args-json 必须是 JSON 字符串数组");
+      extraArgsList = parsed.map(String);
+    }
+    const added = addHarnessProfile(config, name, {
+      kind: flags.kind,
+      command: flags.command,
+      binary: flags.binary,
+      launcher: flags.launcher,
+      requireProxy: Boolean(flags["require-proxy"]),
+      model: flags.model,
+      effort: flags.effort,
+      mode: flags.mode,
+      promptMode: flags["prompt-mode"] || "auto",
+      sandbox: flags["no-sandbox"] ? false : Boolean(flags.sandbox),
+      dangerouslySkipPermissions: flags["ask-permissions"] ? false : true,
+      timeoutMs: flags["timeout-ms"] ? Number(flags["timeout-ms"]) : undefined,
+      args: argsList,
+      extraArgs: extraArgsList,
+    });
+    if (flags["set-default"]) {
+      config.harnesses.default = added.name;
+    }
+    await saveConfig(config, home);
+    console.log(`已保存本地 Harness 配置: ${added.name} (kind=${added.kind})${flags["set-default"] ? " [已设为默认]" : ""}`);
+    return;
+  }
+
+  if (sub === "rm" || sub === "remove") {
+    const name = subArgs[1];
+    if (!name) throw new Error("用法: harness rm <name>");
+    const removed = removeHarnessProfile(config, name);
+    await saveConfig(config, home);
+    console.log(`已移除本地 Harness 配置: ${removed.name}（当前默认: ${config.harnesses.default}）`);
+    return;
+  }
+
+  throw new Error(`未知 harness 子命令: ${sub}`);
+}
+
+async function maybeWriteCloudUserFile(targetFile, user, config, flags) {
+  if (!targetFile) return "";
+  const outPath = expandPath(String(targetFile));
+  const payload = {
+    version: 1,
+    userId: user.id,
+    userKey: user.key,
+    sessionId: flags.session ? String(flags.session).trim() : "",
+    harness: user.defaultHarness || "",
+    bridgeUrl: String(flags["bridge-url"] || config.server?.publicUrl || "").replace(/\/+$/, ""),
+    updatedAt: new Date().toISOString(),
+  };
+  await writeJsonAtomic(outPath, payload, 0o600);
+  return outPath;
+}
+
+async function cmdUser(subArgs, flags) {
+  const sub = subArgs[0] || "list";
+  const { home, config } = await loadConfig({ home: flags.home });
+
+  if (sub === "list") {
+    const users = Object.values(config.users || {});
+    console.log(`全局强制多用户实名验签 (security.requireUserAuth): ${Boolean(config.security?.requireUserAuth)}`);
+    if (users.length === 0) {
+      console.log("暂未登记任何云端用户。使用 `user add <userId>` 为每位开发者分配独立签名密钥。");
+      return;
+    }
+    for (const u of users) {
+      console.log(
+        `- ${u.id} (${u.name}) [role=${u.role}, enabled=${u.enabled !== false}] | projects=${(u.allowedProjects || ["*"]).join(",")} | defaultHarness=${u.defaultHarness || "(继承)"} | allowedHarnesses=${u.allowedHarnesses?.length ? u.allowedHarnesses.join(",") : "*"} | key=已配置(masked, len=${String(u.key || "").length})`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "require-auth") {
+    const val = String(subArgs[1] || "").trim().toLowerCase();
+    if (!["on", "off", "true", "false", "1", "0"].includes(val)) {
+      throw new Error("用法: user require-auth <on|off>");
+    }
+    config.security.requireUserAuth = ["on", "true", "1"].includes(val);
+    await saveConfig(config, home);
+    console.log(`已更新 security.requireUserAuth = ${config.security.requireUserAuth}`);
+    return;
+  }
+
+  if (sub === "add") {
+    const userId = subArgs[1] || flags.id || flags.user;
+    if (!userId) throw new Error("用法: user add <userId> [--name <name>] [--projects \"p1,p2|*\"] [--default-harness <name>]");
+    const allowedProjects = splitCsvFlag(flags.projects);
+    const allowedHarnesses = splitCsvFlag(flags.harnesses || flags["allowed-harnesses"]);
+    const user = addUser(config, {
+      id: userId,
+      upsert: Boolean(flags.upsert),
+      name: flags.name || userId,
+      key: flags.key ? String(flags.key).trim() : undefined,
+      role: flags.role === "admin" ? "admin" : "member",
+      enabled: flags.disabled ? false : true,
+      allowedProjects: allowedProjects && allowedProjects.length > 0 ? allowedProjects : ["*"],
+      allowedHarnesses: allowedHarnesses || [],
+      defaultHarness: flags["default-harness"] || flags.harness || "",
+    });
+    await saveConfig(config, home);
+    const writtenPath = await maybeWriteCloudUserFile(flags["write-user-file"], user, config, flags);
+    console.log(
+      `已登记云端用户: ${user.id} (role=${user.role}, projects=${user.allowedProjects.join(",")}, defaultHarness=${user.defaultHarness || "继承"})`,
+    );
+    if (writtenPath) {
+      console.log(`已导出 0600 云端 current_user 文件: ${writtenPath}`);
+    }
+    if (flags["show-key"]) {
+      console.log(`云端初始化命令（请在云端会话执行，切勿提交到 Git）:`);
+      console.log(
+        `  bash .agents/skills/cloud-local-handoff/scripts/handoff.sh user-init --user "${user.id}" --key "${user.key}"${user.defaultHarness ? ` --harness "${user.defaultHarness}"` : ""}`,
+      );
+    } else if (!writtenPath) {
+      console.log(`独立签名密钥已写入 ${configPath(home)} (0600，默认不回显明文；如需直接导出文件请传 --write-user-file <path>)`);
+    }
+    return;
+  }
+
+  if (sub === "rotate-key") {
+    const userId = subArgs[1];
+    if (!userId) throw new Error("用法: user rotate-key <userId> [--write-user-file <path>] [--show-key]");
+    const user = rotateUserKey(config, userId);
+    await saveConfig(config, home);
+    const writtenPath = await maybeWriteCloudUserFile(flags["write-user-file"], user, config, flags);
+    console.log(`已轮换用户 ${user.id} 的独立签名密钥（旧密钥立即失效）。`);
+    if (writtenPath) {
+      console.log(`已更新 0600 云端 current_user 文件: ${writtenPath}`);
+    }
+    if (flags["show-key"]) {
+      console.log(
+        `  bash .agents/skills/cloud-local-handoff/scripts/handoff.sh user-init --user "${user.id}" --key "${user.key}"${user.defaultHarness ? ` --harness "${user.defaultHarness}"` : ""}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "rm" || sub === "remove") {
+    const userId = subArgs[1];
+    if (!userId) throw new Error("用法: user rm <userId>");
+    const removed = removeUser(config, userId);
+    await saveConfig(config, home);
+    console.log(`已移除云端用户: ${removed.id}`);
+    return;
+  }
+
+  throw new Error(`未知 user 子命令: ${sub}`);
+}
+
 async function cmdDoctor(flags) {
   const home = resolveHome(flags.home);
   const { config } = await loadConfig({ home });
@@ -348,10 +589,19 @@ async function cmdDoctor(flags) {
     : path.join(home, "worktrees");
   console.log(`[OK]   临时目录: runsDir=${resolvedRunsDir} | worktreesDir=${resolvedWorktreesDir}`);
 
+  const userCount = Object.keys(config.users || {}).length;
+  console.log(
+    `[OK]   多用户验签配置: 已登记 ${userCount} 名云端用户 (security.requireUserAuth=${Boolean(config.security?.requireUserAuth)})`,
+  );
+
   if (!flags["skip-proxy"]) {
+    const defaultHarnessName = config.harnesses?.default || "agy";
     try {
-      const runnerCheck = await checkAgyRunner(config);
-      const label = runnerCheck.runner.kind === "launcher" ? "出口代理与 agy" : "本机 agy CLI";
+      const runnerCheck = await checkHarnessRunner(config, defaultHarnessName);
+      const label =
+        runnerCheck.runner.kind === "launcher"
+          ? `出口代理与默认 Harness (${defaultHarnessName})`
+          : `默认本地 Harness (${defaultHarnessName}/${runnerCheck.profile.kind})`;
       if (runnerCheck.ok) {
         console.log(`[OK]   ${label} 校验通过 (${runnerCheck.runner.command}): ${runnerCheck.detail}`);
       } else {
@@ -359,8 +609,22 @@ async function cmdDoctor(flags) {
         hasError = true;
       }
     } catch (err) {
-      console.log(`[ERR]  agy 执行入口解析失败: ${err?.message || err}`);
+      console.log(`[ERR]  默认 Harness (${defaultHarnessName}) 执行入口解析失败: ${err?.message || err}`);
       hasError = true;
+    }
+
+    for (const extraName of Object.keys(config.harnesses?.profiles || {})) {
+      if (extraName === defaultHarnessName) continue;
+      try {
+        const extraCheck = await checkHarnessRunner(config, extraName);
+        if (extraCheck.ok) {
+          console.log(`[OK]   扩展 Harness (${extraName}/${extraCheck.profile.kind}) 就绪: ${extraCheck.detail}`);
+        } else {
+          console.log(`[WARN] 扩展 Harness (${extraName}/${extraCheck.profile.kind}) 暂不可用: ${extraCheck.detail}`);
+        }
+      } catch (err) {
+        console.log(`[WARN] 扩展 Harness (${extraName}) 未就绪: ${err?.message || err}`);
+      }
     }
   }
 
@@ -371,11 +635,14 @@ async function cmdDoctor(flags) {
       hasError = true;
     } else {
       const bridgeFile = path.join(p.repoPath, ".agents", "bridge.json");
-      let tokenState = p.token ? "local-token:ok" : "local-token:missing";
+      let tokenState = p.requireUserAuth ? "user-auth-required" : p.token ? "local-token:ok" : "local-token:missing";
       if (fs.existsSync(bridgeFile)) {
         try {
           const bj = JSON.parse(fs.readFileSync(bridgeFile, "utf8"));
-          tokenState += bj.projectToken === p.token ? ",repo-bridge:synced" : ",repo-bridge:mismatch";
+          const synced = p.requireUserAuth
+            ? Boolean(bj.requireUserAuth) && !bj.projectToken
+            : bj.projectToken === p.token;
+          tokenState += synced ? ",repo-bridge:synced" : ",repo-bridge:mismatch";
         } catch {
           tokenState += ",repo-bridge:invalid";
         }
@@ -488,6 +755,8 @@ async function main() {
   if (cmd === "enroll") return cmdEnroll(positionals.slice(1), flags);
   if (cmd === "sync-templates") return cmdSyncTemplates(flags);
   if (cmd === "project") return cmdProject(positionals.slice(1), flags);
+  if (cmd === "harness") return cmdHarness(positionals.slice(1), flags);
+  if (cmd === "user") return cmdUser(positionals.slice(1), flags);
   if (cmd === "doctor") return cmdDoctor(flags);
   if (cmd === "start") return cmdStart(flags);
   if (cmd === "status") return cmdStatus(flags);

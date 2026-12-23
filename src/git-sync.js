@@ -237,6 +237,13 @@ export async function prepareRepoForHandoff({
   }
 
   if (expectedCommit) {
+    if (!/^[0-9a-f]{7,40}$/i.test(expectedCommit)) {
+      return {
+        ok: false,
+        blocked: "invalid_expected_commit",
+        message: `非法 expectedCommit 格式：${expectedCommit}`,
+      };
+    }
     try {
       await runGit(project.repoPath, ["merge-base", "--is-ancestor", expectedCommit, remoteRef], { env: gitEnv });
     } catch {
@@ -251,7 +258,11 @@ export async function prepareRepoForHandoff({
   const beforeHead = info.head;
 
   if (project.dirtyPolicy === "worktree") {
-    const wtPath = path.join(worktreesDir, project.id, handoffId);
+    const wtBase = path.resolve(worktreesDir, project.id);
+    const wtPath = path.resolve(wtBase, handoffId);
+    if (!wtPath.startsWith(wtBase + path.sep)) {
+      throw new Error(`非法 worktree 路径越界：${handoffId}`);
+    }
     await ensureDir(path.dirname(wtPath));
     await fsp.rm(wtPath, { recursive: true, force: true });
     const targetRef = expectedCommit || remoteRef;
@@ -495,7 +506,7 @@ export async function readGitRefJson({ repoPath, refName, filename = "payload.js
 }
 
 export async function deleteRemoteGitRef({ repoPath, refName, gitEnv = {} }) {
-  if (!refName) return;
+  if (!refName || !/^agy-collab\/[A-Za-z0-9._-]+$/.test(String(refName))) return;
   try {
     await runGit(repoPath, ["push", "origin", `:refs/heads/${refName}`], { env: gitEnv, timeoutMs: 60000 });
   } catch {

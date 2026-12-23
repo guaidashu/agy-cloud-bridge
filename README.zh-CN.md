@@ -7,7 +7,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![零外部依赖](https://img.shields.io/badge/%E5%A4%96%E9%83%A8%E4%BE%9D%E8%B5%96-0-success.svg)](./package.json)
 
-**零依赖的通用云端 ⇄ 本机 [Antigravity (`agy`)](https://antigravity.google) 协同网关。**
+**零依赖的通用云端 ⇄ 本机多 Harness（`agy` / Claude Code / Codex / Gemini CLI / 自定义执行器）与多用户独立验签协同网关。**
 
 把高强度的 AI 写代码、全仓索引、依赖安装、编译构建和自动化单测全部留在 **Antigravity 云端沙盒**，仅在真正需要本地同步、页面/移动端预览、本地服务热重载或访问内网/硬件环境时，才按需唤醒本机（macOS / Linux）轻量协同。
 
@@ -44,13 +44,19 @@
    - **Post-flight 自动兜底**：无论本地 `agy` 执行成功、报错还是超时，只要退出后检测到 `git status --porcelain` 非空，自动执行 `git stash push -u -m "agy-bridge-leftover:<handoffId>"` 安全暂存（保留 `.agy-local` 与未变更关联仓的用户手改），并在返回云端的 `summary` 中追加 `[Post-flight 告警]`——既不丢文件，又永远不会把下一轮派发锁死在 `phase=dirty_tree`。
 4. **多仓库同组协同（`--group`）**：
    - 云端同时改动并推送多个同组仓库时，只需执行**一次** `handoff.sh dispatch`：网关自动只拉取有新增提交的关联仓，汇总变更清单交给单个本机 `agy` 统一联调，并通过 `--pull` 批量拉回多仓修复。
-5. **纵深安全防线**：
-   - 项目级独立 `HMAC-SHA256` 令牌（`proj_...`）+ 5 分钟防重放窗口 + Nonce 去重 + 跨项目/跨组越权拦截（`403 FORBIDDEN_PROJECT_SCOPE`）。
+5. **可插拔本地多 Harness 引擎**：
+   - 原生支持 **`agy`**（默认）、**`claude`**（Claude Code CLI）、**`codex`**（Codex CLI）、**`gemini`**（Gemini CLI）以及任意 **`custom`** 自定义执行脚本（支持 `{{promptFile}}`、`{{userId}}`、`{{handoffId}}`、`{{repoDir}}`、`{{scratchDir}}` 占位符模板）。
+   - 支持全局、项目级、用户级或单次派发（`--harness <name>`）四级选择与 `allowedHarnesses` 白名单控制，并自动生成跨协议安全护栏配置（`CLAUDE.md` + `.claude/settings.json`、`GEMINI.md` + `.gemini/settings.json`、`AGENTS.md` + `.agents/hooks.json`）。
+6. **多用户云端并发开发（`current_user*` 会话级忽略文件 + 用户独立 HMAC 签名）**：
+   - 本机通过 `node src/cli.js user add <userId>` 为每位开发者生成独立的 `usr_...` 签名密钥并绑定允许访问的项目与 Harness。
+   - 多用户同时在云端开发时，每次会话通过 `handoff.sh user-init --user <id> --key <usr_...>` 生成被 Git 忽略的 `current_user*` 文件（如 `.agents/current_user.<sessionId>.<userId>.json`，支持 JSON 或 `KEY=VALUE` 格式）；`handoff.sh` 自动按当前会话匹配身份、携带 `X-Bridge-User` 以该用户独立密钥签名，服务端严格按用户隔离工作流（`<userId>::<workflowId>`）、工作区（`--u-<userId>`）与记录查询权限。
+7. **纵深安全防线**：
+   - 用户级独立签名密钥（`usr_...`）与项目级独立令牌（`proj_...`）`HMAC-SHA256` 验签 + 5 分钟防重放窗口 + Nonce 去重 + 可选 `requireUserAuth=true` 强制实名模式（开启后 `.agents/bridge.json` 不落盘任何共享令牌）。
    - `enroll` 默认检测 GitHub 公开仓库（`HTTP 200`）并拒绝注入令牌，防止私有配置外泄。
-   - 外部隔离工作区 `PreToolUse` 安全护栏（`bridge/agy-bridge-guard.mjs`），拦截敏感目录读取、环境变量导出、高危系统命令、强推及未授权 `git push`。
+   - 外部隔离工作区 `PreToolUse` 安全护栏（`bridge/agy-bridge-guard.mjs`），拦截敏感目录读取、`current_user*` 密钥文件读写、环境变量导出、高危系统命令、强推及未授权 `git push`。
    - **可选 Fail-Closed 出口代理隔离**（`agy.requireProxy = true` + 自定义启动器模板），适合企业/内网隔离场景。
-   - 全链路密钥自动脱敏（`src/redact.js`），支持通过 `security.extraRedactEnvFiles` 追加自定义凭据文件。
-6. **零外部依赖 & 跨平台**：
+   - 全链路密钥自动脱敏（`src/redact.js`），自动擦除 `proj_...`、`usr_...` 及自定义凭据。
+8. **零外部依赖 & 跨平台**：
    - 纯 Node.js 18+ 标准库实现，无需 `npm install`，macOS 与 Linux 开箱即用。
 
 ---
@@ -211,6 +217,59 @@ bash .agents/skills/cloud-local-handoff/scripts/handoff.sh dispatch \
   --pull \
   --ack
 ```
+
+---
+
+## 多 Harness 本地执行引擎与多用户云端并发协同
+
+### 1. 指定本地执行 Harness（`agy` / `claude` / `codex` / `gemini` / `custom`）
+
+```bash
+# 查看当前默认与已配置的 Harness 列表
+node src/cli.js harness list
+
+# 登记自定义本地 Harness 执行器或切换全局默认 Harness
+node src/cli.js harness add my-runner \
+  --kind custom \
+  --command /path/to/my-agent.sh \
+  --args-json '["--prompt-file", "{{promptFile}}", "--user", "{{userId}}"]' \
+  --prompt-mode file
+node src/cli.js harness set-default claude
+
+# 云端单次派发按需指定本地 Harness（受项目与用户 allowedHarnesses 白名单约束）
+bash .agents/skills/cloud-local-handoff/scripts/handoff.sh dispatch \
+  --mode agent --harness claude --task "拉取并执行本地构建与预览检查" --wait 600 --pull --ack
+```
+
+### 2. 多用户云端并发（`current_user*` 会话身份文件 + 每用户独立密钥验签）
+
+当多名开发者同时在云端协作开发时，每位用户拥有独立的 `usr_...` 签名密钥，云端按「会话 + 用户」写入 `current_user` 前缀的 Git 忽略文件，本地网关通过对应用户的本地密钥严格验签并隔离会话：
+
+1. **本机网关侧**：登记项目（可选开启 `--require-user-auth`，开启后 `.agents/bridge.json` 不再写入共享 `projectToken`）并为每位用户分配独立密钥：
+   ```bash
+   node src/cli.js enroll /path/to/repo \
+     --bridge-url https://bridge.example.com \
+     --require-user-auth \
+     --allowed-users "alice,bob" \
+     --allowed-harnesses "agy,claude,codex"
+
+   node src/cli.js user add alice \
+     --projects "your-project" \
+     --harnesses "agy,claude" \
+     --default-harness claude \
+     --show-key
+   ```
+2. **云端会话侧**：每次发起云端会话时生成被 `.gitignore` 忽略的 `current_user*` 文件（默认落盘 `.agents/current_user.<sessionId>.<userId>.json`，权限 `0600`，同时兼容 JSON 与 `KEY=VALUE` 格式）：
+   ```bash
+   bash .agents/skills/cloud-local-handoff/scripts/handoff.sh user-init \
+     --user alice \
+     --key "usr_<本地分配给alice的独立密钥>" \
+     --harness claude
+
+   # 核验当前云端会话解析到的生效用户与 Harness
+   bash .agents/skills/cloud-local-handoff/scripts/handoff.sh whoami
+   ```
+   执行 `handoff.sh dispatch` 时，脚本自动按当前会话 ID（`$ANTIGRAVITY_CONVERSATION_ID` / `$AGY_BRIDGE_SESSION_ID` / `--session`）匹配对应的 `current_user*` 文件，将 `user:<userId>` 绑定进 `HMAC-SHA256` 签名报文并发送 `X-Bridge-User`；若同仓存在多用户文件而当前会话未匹配身份，客户端将自动 **Fail-Closed 拒绝派发**，彻底杜绝多用户串用密钥。
 
 ---
 

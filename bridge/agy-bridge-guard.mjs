@@ -11,6 +11,7 @@
  * - 禁止破坏性系统级控制命令与强制推送（git push --force）；
  * - 当 AGY_BRIDGE_ALLOW_PUSH !== "1" 时禁止 git push。
  */
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,6 +30,13 @@ const WRITE_TOOLS = new Set([
   "create_file",
   "delete_file",
   "generate_image",
+  // Claude Code / Gemini CLI / Generic Agent tool aliases
+  "Write",
+  "Edit",
+  "MultiEdit",
+  "NotebookEdit",
+  "WriteFile",
+  "Replace",
 ]);
 
 const ALWAYS_BLOCKED_TOOLS = new Set([
@@ -40,6 +48,8 @@ const ALWAYS_BLOCKED_TOOLS = new Set([
   "schedule_create",
   "schedule_edit",
   "delete_knowledge",
+  // Claude Code / Generic interactive tools
+  "AskUserQuestion",
 ]);
 
 const READ_TOOLS = new Set([
@@ -54,6 +64,12 @@ const READ_TOOLS = new Set([
   "grep",
   "glob",
   "ls",
+  // Claude Code / Gemini CLI tool aliases
+  "Read",
+  "Glob",
+  "Grep",
+  "LS",
+  "ReadFile",
 ]);
 
 const PATH_ARG_KEYS = [
@@ -65,6 +81,7 @@ const PATH_ARG_KEYS = [
   "SearchDirectory",
   "Cwd",
   "file_path",
+  "notebook_path",
   "path",
   "dir",
   "directory",
@@ -92,23 +109,60 @@ function parseList(value) {
   }
 }
 
+function resolveRealPathSafe(absPath) {
+  const parts = [];
+  let cur = absPath;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return absPath;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function normalizePath(p, baseCwd) {
   const expanded = String(p)
     .replace(/^\$HOME(?=$|\/)/, os.homedir())
     .replace(/^\$\{HOME\}(?=$|\/)/, os.homedir())
     .replace(/^~(?=$|\/)/, os.homedir());
-  return path.resolve(baseCwd || process.cwd(), expanded);
+  return resolveRealPathSafe(path.resolve(baseCwd || process.cwd(), expanded));
 }
 
 function isUnder(target, root) {
-  const resolvedRoot = path.resolve(root);
+  const resolvedRoot = resolveRealPathSafe(path.resolve(root));
   return target === resolvedRoot || target.startsWith(`${resolvedRoot}${path.sep}`);
 }
 
+const BUILTIN_PROTECTED_PATHS = [
+  "~/.agy-bridge",
+  "~/.ssh",
+  "~/.aws",
+  "~/.gnupg",
+  "~/.codex",
+  "~/Library/LaunchAgents",
+  "/Library/LaunchAgents",
+  "/Library/LaunchDaemons",
+  "~/.zshrc",
+  "~/.zprofile",
+  "~/.zshenv",
+  "~/.bashrc",
+  "~/.bash_profile",
+  "~/.gitconfig",
+];
+
+const SENSITIVE_BASENAME_RE =
+  /^(?:secret\.env|proxy\.env|users\.json|current_user(?:\..*|[_-].*)?|\.credentials|\.netrc)$/i;
+
 export function evaluateToolCall(payload, env = process.env) {
   const toolCall = payload?.toolCall || {};
-  const tool = String(toolCall.name || "").trim();
-  const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
+  const tool = String(toolCall.name || payload?.tool_name || payload?.toolName || "").trim();
+  const rawArgs = toolCall.args ?? payload?.tool_input ?? payload?.toolInput ?? {};
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
   const baseCwd = payload?.cwd || process.cwd();
 
   if (!tool) return { decision: "allow" };
@@ -121,7 +175,9 @@ export function evaluateToolCall(payload, env = process.env) {
   }
 
   const writeRoots = parseList(env.AGY_BRIDGE_GUARD_WRITE_ROOTS).map((p) => normalizePath(p, baseCwd));
-  const deniedRoots = parseList(env.AGY_BRIDGE_GUARD_DENY).map((p) => normalizePath(p, baseCwd));
+  const deniedRoots = [...BUILTIN_PROTECTED_PATHS, ...parseList(env.AGY_BRIDGE_GUARD_DENY)].map((p) =>
+    normalizePath(p, baseCwd),
+  );
   const allowPush = env.AGY_BRIDGE_ALLOW_PUSH === "1";
 
   const deniedHit = (target) => deniedRoots.find((root) => isUnder(target, root));
@@ -131,6 +187,9 @@ export function evaluateToolCall(payload, env = process.env) {
     if (typeof raw !== "string" || !raw.trim()) return null;
     if (/[*?]/.test(raw) && !raw.includes("/")) return null;
     const target = normalizePath(raw, baseCwd);
+    if (SENSITIVE_BASENAME_RE.test(path.basename(target))) {
+      return `安全护栏：禁止读取或篡改桥接密钥与敏感凭据文件 \`${path.basename(target)}\``;
+    }
     const blocked = deniedHit(target);
     if (blocked) return `安全护栏：禁止访问敏感路径 \`${blocked}\``;
     return null;
@@ -139,6 +198,9 @@ export function evaluateToolCall(payload, env = process.env) {
   const checkWritePath = (raw) => {
     if (typeof raw !== "string" || !raw.trim()) return null;
     const target = normalizePath(raw, baseCwd);
+    if (SENSITIVE_BASENAME_RE.test(path.basename(target))) {
+      return `安全护栏：禁止写入或篡改桥接密钥与敏感凭据文件 \`${path.basename(target)}\``;
+    }
     const blocked = deniedHit(target);
     if (blocked) return `安全护栏：禁止写入敏感路径 \`${blocked}\``;
     if (writeRoots.length > 0 && !allowedWrite(target)) {
@@ -157,21 +219,28 @@ export function evaluateToolCall(payload, env = process.env) {
   }
 
   // 2. 终端命令工具
-  if (tool === "run_command" || tool === "bash" || tool === "pwsh") {
+  if (
+    tool === "run_command" ||
+    tool === "bash" ||
+    tool === "pwsh" ||
+    tool === "Bash" ||
+    tool === "run_shell_command" ||
+    tool === "Shell"
+  ) {
     const command = String(args.CommandLine || args.command || args.script || "");
     if (!command.trim()) return { decision: "allow" };
 
     if (/(^|[;&|]\s*)(env|printenv|export\s+-p)(\s|$)/.test(command)) {
       return { decision: "deny", reason: "安全护栏：禁止导出环境变量（可能包含代理或鉴权密钥）" };
     }
-    if (/\$(?:AGY_BRIDGE_SECRET|BRIDGE_SECRET|PROXY_PASS|PROXY_USER|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|ANTHROPIC_API_KEY)\b/.test(command)) {
+    if (/\$(?:AGY_BRIDGE_SECRET|BRIDGE_SECRET|AGY_BRIDGE_USER_KEY|PROXY_PASS|PROXY_USER|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|ANTHROPIC_API_KEY)\b/.test(command)) {
       return { decision: "deny", reason: "安全护栏：禁止通过敏感环境变量访问密钥" };
     }
-    if (/(^|[\s/"'=])\.(ssh|aws|gnupg|kube|docker|codex|agy-bridge)(\/|\s|$)/.test(command)) {
-      return { decision: "deny", reason: "安全护栏：禁止访问凭据或网关配置目录" };
+    if (/(^|[\s/"'=])(?:\.(ssh|aws|gnupg|kube|docker|codex|agy-bridge|zshrc|zprofile|zshenv|bashrc|gitconfig)|LaunchAgents|LaunchDaemons)(\/|\s|["';|&]|$)/.test(command)) {
+      return { decision: "deny", reason: "安全护栏：禁止访问凭据、启动项或网关配置目录" };
     }
-    if (/(?:^|[\s/"'=])(?:[^/\s"']+\/)*(?:secret\.env|proxy\.env|\.credentials|\.netrc)(?:[\s"'`;|&]|$)/i.test(command)) {
-      return { decision: "deny", reason: "安全护栏：禁止读取代理凭据或鉴权密钥文件" };
+    if (/(?:^|[\s/"'=])(?:[^/\s"']+\/)*(?:secret\.env|proxy\.env|users\.json|current_user[^\s"'`;|&]*|\.credentials|\.netrc)(?:[\s"'`;|&]|$)/i.test(command)) {
+      return { decision: "deny", reason: "安全护栏：禁止读取代理凭据、用户密钥或鉴权配置文件" };
     }
 
     if (args.Cwd) {
@@ -215,6 +284,9 @@ export function evaluateToolCall(payload, env = process.env) {
 }
 
 async function main() {
+  const formatIdx = process.argv.indexOf("--format");
+  const outFormat = formatIdx !== -1 && process.argv[formatIdx + 1] ? process.argv[formatIdx + 1] : "agy";
+
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
@@ -227,6 +299,14 @@ async function main() {
     }
   }
   const decision = evaluateToolCall(payload, process.env);
+  if (outFormat === "claude") {
+    if (decision.decision === "deny") {
+      process.stderr.write(`${decision.reason || "Blocked by agy-bridge-guard"}\n`);
+      process.exit(2);
+    }
+    process.stdout.write("{}\n");
+    return;
+  }
   process.stdout.write(`${JSON.stringify(decision)}\n`);
 }
 

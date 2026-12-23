@@ -7,7 +7,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-success.svg)](./package.json)
 
-**A zero-dependency Cloud ⇄ Local [Antigravity (`agy`)](https://antigravity.google) collaboration gateway.**
+**A zero-dependency Cloud ⇄ Local Multi-Harness & Multi-User AI collaboration gateway (`agy` / Claude Code / Codex / Gemini CLI / Custom Harness).**
 
 Run heavy AI coding, repository indexing, dependency installs, builds, and tests inside **Antigravity Cloud** — and only wake your local machine (macOS / Linux) on demand for lightweight Git sync, live preview, service hot-reload, or local-only hardware/intranet debugging.
 
@@ -44,13 +44,19 @@ Running autonomous AI coding agents full-time on a personal laptop hammers the l
    - **Post-flight Auto-Stash**: Whether local `agy` succeeds, errors out, or times out, any leftover uncommitted/untracked files are safely stashed via `git stash push -u -m "agy-bridge-leftover:<handoffId>"` (preserving gitignored `.agy-local` and pre-existing user WIP in unchanged peer repos) with a warning appended to `summary` — zero lost files and zero next-round `dirty_tree` deadlocks.
 4. **Multi-Repo Group Coordination (`--group`)**:
    - Modify multiple sibling repos in Cloud, run **one** `handoff.sh dispatch`, and the gateway selectively syncs only changed repos, launches a single local `agy` with a multi-repo change manifest, and pulls cross-repo fixes back via `--pull`.
-5. **Defense-in-Depth Security**:
-   - Per-project scoped `HMAC-SHA256` tokens (`proj_...`) + 5-minute replay window + nonce deduplication.
+5. **Pluggable Local Multi-Harness Engine**:
+   - Out-of-the-box support for **`agy`** (default), **`claude`** (Claude Code CLI), **`codex`** (Codex CLI), **`gemini`** (Gemini CLI), and **`custom`** template runners (`{{promptFile}}`, `{{userId}}`, `{{handoffId}}`, `{{repoDir}}`, `{{scratchDir}}`).
+   - Selectable globally, per-project, per-user, or per-dispatch (`--harness <name>`) with strict project/user `allowedHarnesses` whitelisting and cross-protocol `PreToolUse` guard hooks (`CLAUDE.md` + `.claude/settings.json`, `GEMINI.md` + `.gemini/settings.json`, `AGENTS.md` + `.agents/hooks.json`).
+6. **Multi-User Concurrent Cloud Development (`current_user*` Per-User HMAC Signing)**:
+   - Register per-developer signing keys (`usr_...`) locally via `node src/cli.js user add <userId>` with per-user project/harness permissions.
+   - In Cloud, each session + user writes a gitignored `current_user*` file (e.g. `.agents/current_user.<sessionId>.<userId>.json` via `handoff.sh user-init --user <id> --key <usr_...>`). `handoff.sh` automatically resolves the active session's identity, sends `X-Bridge-User` + `X-Bridge-Session`, binds `user:<userId>` into the `HMAC-SHA256` canonical signature, and isolates local workflows (`<userId>::<workflowId>`) and workspaces (`--u-<userId>`).
+7. **Defense-in-Depth Security**:
+   - Per-user (`usr_...`) and per-project (`proj_...`) scoped `HMAC-SHA256` signatures + 5-minute replay window + nonce deduplication + optional `requireUserAuth=true` strict mode (omitting shared `projectToken` from `.agents/bridge.json`).
    - Automatic GitHub public-repo detection on `enroll` to prevent accidental token exposure.
-   - External workspace `PreToolUse` guardrail (`bridge/agy-bridge-guard.mjs`) blocking sensitive credential paths, env dumps, destructive commands, and unauthorized `git push`.
+   - External workspace `PreToolUse` guardrail (`bridge/agy-bridge-guard.mjs`) blocking sensitive credential paths, `current_user*` files, env dumps, destructive commands, and unauthorized `git push`.
    - Optional **Fail-Closed Egress Proxy Isolation** (`agy.requireProxy = true` + custom launcher).
    - Automatic secret redaction (`src/redact.js`) across summaries, errors, and audit logs.
-6. **Zero Dependencies & Cross-Platform**:
+8. **Zero Dependencies & Cross-Platform**:
    - Pure Node.js 18+ standard library; works on macOS and Linux with zero `npm install` bloat.
 
 ---
@@ -211,6 +217,60 @@ bash .agents/skills/cloud-local-handoff/scripts/handoff.sh dispatch \
   --pull \
   --ack
 ```
+
+---
+
+## Multi-Harness Local Execution & Multi-User Cloud Collaboration
+
+### 1. Specify Any Local Harness (`agy` / `claude` / `codex` / `gemini` / `custom`)
+
+```bash
+# List active default & registered harness profiles
+node src/cli.js harness list
+
+# Register a custom local harness or switch the global default
+node src/cli.js harness add my-runner \
+  --kind custom \
+  --command /path/to/my-agent.sh \
+  --args-json '["--prompt-file", "{{promptFile}}", "--user", "{{userId}}"]' \
+  --prompt-mode file
+node src/cli.js harness set-default claude
+
+# Or target a specific harness on a single Cloud dispatch (subject to allowedHarnesses)
+bash .agents/skills/cloud-local-handoff/scripts/handoff.sh dispatch \
+  --mode agent --harness claude --task "Verify local build & preview" --wait 600 --pull --ack
+```
+
+### 2. Multi-User Cloud Sessions (`current_user*` Per-Session Identity & Per-User HMAC)
+
+When multiple developers collaborate in Cloud on the same repository, each user gets an isolated `usr_...` signing key on the local gateway — avoiding shared tokens and isolating workflows/workspaces per user:
+
+1. **On Local Gateway**: Enroll with `--require-user-auth` (optional strict mode, omits `projectToken` from `.agents/bridge.json`) and register each developer:
+   ```bash
+   node src/cli.js enroll /path/to/repo \
+     --bridge-url https://bridge.example.com \
+     --require-user-auth \
+     --allowed-users "alice,bob" \
+     --allowed-harnesses "agy,claude,codex"
+
+   node src/cli.js user add alice \
+     --projects "your-project" \
+     --harnesses "agy,claude" \
+     --default-harness claude \
+     --show-key
+   ```
+2. **In Each Cloud Session**: Write a gitignored `current_user*` file bound to `(session + user)` (JSON or `KEY=VALUE` format; `.gitignore` automatically ignores `current_user*` and `.agents/current_user*`):
+   ```bash
+   bash .agents/skills/cloud-local-handoff/scripts/handoff.sh user-init \
+     --user alice \
+     --key "usr_<alice_unique_signing_key>" \
+     --harness claude
+   # Writes .agents/current_user.<sessionId>.alice.json (chmod 600, gitignored)
+
+   # Inspect active resolved identity for current session
+   bash .agents/skills/cloud-local-handoff/scripts/handoff.sh whoami
+   ```
+   On `handoff.sh dispatch`, the client matches the active session (`$ANTIGRAVITY_CONVERSATION_ID` / `$AGY_BRIDGE_SESSION_ID` / `--session`), signs `HMAC-SHA256` with `user:alice` bound into the canonical payload, and fails closed if multiple users' files exist without an explicit session/user match.
 
 ---
 

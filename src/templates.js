@@ -38,17 +38,22 @@ export function buildBridgeConfigJson({
   defaultChannel = "http",
   defaultWaitSec = 960,
   localMarkerFile = DEFAULT_LOCAL_MARKER,
+  defaultHarness = "",
+  requireUserAuth = false,
 }) {
+  const strictUserAuth = Boolean(requireUserAuth);
   const out = {
     version: 1,
     bridgeUrl: String(bridgeUrl || "").replace(/\/+$/, ""),
     projectId: String(projectId || ""),
-    projectToken: String(projectToken || ""),
+    projectToken: strictUserAuth ? "" : String(projectToken || ""),
     defaultChannel,
     defaultWaitSec,
     localMarkerFile: normalizeLocalMarkerFile(localMarkerFile),
   };
   if (group) out.group = String(group).trim();
+  if (defaultHarness) out.defaultHarness = String(defaultHarness).trim();
+  if (strictUserAuth) out.requireUserAuth = true;
   return out;
 }
 
@@ -98,15 +103,23 @@ export function buildWorkspaceRuleMd({
   localContext = "",
   localMarkerFile = DEFAULT_LOCAL_MARKER,
   allowGitPush = true,
+  defaultHarness = "",
+  requireUserAuth = false,
 }) {
   const marker = normalizeLocalMarkerFile(localMarkerFile);
   const groupLine = group
-    ? `- **多仓库协同分组（\`group: ${group}\`）**：若云端同时修改并 \`git push\` 了多个同组仓库，只需在任意一个已推代码的仓库执行**一次** \`handoff.sh dispatch\`（脚本会自动扫描云端同级目录 \`../*/.agents/bridge.json\` 的同组仓库提交，且本地网关也会自动增量拉取所有有新提交的同组仓库、汇总变更清单交给单个本地 \`agy\` 统一处理，支持 \`--pull\` 批量拉回多仓修复）。\n`
+    ? `- **多仓库协同分组（\`group: ${group}\`）**：若云端同时修改并 \`git push\` 了多个同组仓库，只需在任意一个已推代码的仓库执行**一次** \`handoff.sh dispatch\`（脚本会自动扫描云端同级目录 \`../*/.agents/bridge.json\` 的同组仓库提交，且本地网关也会自动增量拉取所有有新提交的同组仓库、汇总变更清单交给单个本地 Harness 统一处理，支持 \`--pull\` 批量拉回多仓修复）。\n`
     : "";
   const fastLine =
     Array.isArray(fastPaths) && fastPaths.length > 0
-      ? `- **零 Token 快同路径（\`fastPaths\`）**：\`${fastPaths.join("`, `")}\`（仅改这些文件时本地自动 \`git pull\`，不唤起本地 \`agy\`）。\n`
+      ? `- **零 Token 快同路径（\`fastPaths\`）**：\`${fastPaths.join("`, `")}\`（仅改这些文件时本地自动 \`git pull\`，不唤起本地 Agent）。\n`
       : "";
+  const harnessLine = defaultHarness
+    ? `- **默认本地 Harness**：\`${defaultHarness}\`（可通过 \`--harness <agy|claude|codex|gemini|custom>\` 或用户级配置按白名单切换）。\n`
+    : `- **多 Harness 支持**：默认使用本地 \`agy\`，也可按权限通过 \`--harness <agy|claude|codex|gemini|custom>\` 指定本地执行器。\n`;
+  const userAuthLine = requireUserAuth
+    ? `- **多用户实名密钥模式（\`requireUserAuth=true\`）**：云端每次发起会话必须提供被 Git 忽略的 \`current_user*\` 身份文件（如 \`.agents/current_user.<sessionId>.<userId>.json\`，可通过 \`handoff.sh user-init --user <userId> --key <usr_...>\` 生成），由 \`handoff.sh\` 自动读取并以该用户独立密钥进行 \`X-Bridge-User\` HMAC 签名。\n`
+    : `- **多用户云端并发支持（可选 \`current_user*\`）**：若存在被 Git 忽略的 \`current_user*\` 会话身份文件（如 \`.agents/current_user.<sessionId>.<userId>.json\`），\`handoff.sh\` 将自动按当前会话匹配对应用户独立密钥进行 \`X-Bridge-User\` 签名并隔离本地工作流。\n`;
   const ctxLine = localContext ? `- **本地环境说明**：${localContext}\n` : "";
   const localCommitStep = allowGitPush
     ? "对本次合法修复或构建/编辑器自动生成的受控文件（如 `.meta`、lockfile、自动生成代码等），在对应仓库用清晰的中文 commit message 执行 `git add`、`git commit` 并 `git push` 推回当前分支（禁止 `--force`），以便网关记录 `pushedCommit` 供云端 `--pull` 同步；"
@@ -134,20 +147,40 @@ description: Antigravity 云端 ⇄ 本机双端对称协同规则（云端强�
      2. ${localCommitStep}
      3. 对无意义构建噪音或临时调试修改执行 \`git checkout -- <file>\`（或 \`git restore\`）还原；截图、日志、临时产物只写入桥接隔离暂存目录或立即删除，严禁留在业务仓库；
      4. **退出前断言 \`git status --porcelain\` 输出为空（\`dirtyCount=0\`）**；若退出时仍残留未提交改动，桥接网关 Post-flight 将自动执行 \`git stash push -u -m "agy-bridge-leftover:<handoffId>"\` 安全暂存并向云端追加告警（注：任务启动前的 Pre-flight \`dirty_tree\` 检查保持不变，继续保护用户平时手改未提交的代码）。
-${groupLine}${fastLine}${ctxLine}`;
+${harnessLine}${userAuthLine}${groupLine}${fastLine}${ctxLine}`;
 }
 
-export function buildWorkspaceSkillMd({ projectId, localMarkerFile = DEFAULT_LOCAL_MARKER }) {
+export function buildWorkspaceSkillMd({
+  projectId,
+  localMarkerFile = DEFAULT_LOCAL_MARKER,
+  defaultHarness = "",
+  requireUserAuth = false,
+}) {
   const marker = normalizeLocalMarkerFile(localMarkerFile);
+  const userInitSection = `## 多用户云端会话身份（\`current_user*\` 忽略文件）与本地 Harness 选择
+
+- **多用户独立签名（${requireUserAuth ? "当前项目强制开启 `requireUserAuth=true`" : "可选，存在 `current_user*` 文件时自动启用"}）**：
+  多用户同时在云端开发时，每个「会话 + 用户」可在仓内写入被 \`.gitignore\` 忽略的 \`current_user*\` 文件（推荐路径：\`.agents/current_user.<sessionId>.<userId>.json\` 或项目根目录 \`current_user.<sessionId>.<userId>.json\`）：
+  \`\`\`bash
+  bash .agents/skills/cloud-local-handoff/scripts/handoff.sh user-init \\
+    --user "<userId>" \\
+    --key "<本地网关分配的 usr_ 独立密钥>" \\
+    --session "<会话ID，缺省自动读取 ANTIGRAVITY_CONVERSATION_ID>" \\
+    --harness "${defaultHarness || "agy"}"
+  \`\`\`
+  \`handoff.sh dispatch\` 会自动匹配当前会话的 \`current_user*\` 文件，附带 \`X-Bridge-User\` 请求头并用该用户专属密钥完成 HMAC-SHA256 签名；可通过 \`handoff.sh whoami\` 查看当前生效身份。
+- **指定本地执行 Harness**：支持 \`--harness <agy|claude|codex|gemini|custom>\`（也可写入 \`current_user*\` 的 \`harness\` 字段或项目默认配置${defaultHarness ? `，当前默认 \`${defaultHarness}\`` : ""}）。
+`;
   return `---
 name: cloud-local-handoff
-description: Dispatch a local sync, restart, preview, or debug task for project ${projectId} to the user's local Antigravity bridge using the project-scoped .agents/bridge.json configuration, waiting with zero LLM token consumption and automatically cleaning up artifacts.
+description: Dispatch a local sync, restart, preview, or debug task for project ${projectId} to the user's local bridge (agy / claude / codex / gemini / custom harness) using .agents/bridge.json and optional per-user current_user* credentials, waiting with zero LLM token consumption and automatically cleaning up artifacts.
 ---
 
 # Cloud ⇄ Local Handoff Skill (${projectId})
 
-本技能专供 **Antigravity 云端 Agent** 在完成 \`git commit && git push\` 后自主调用本机 Antigravity，已内置项目级配置（\`.agents/bridge.json\`），**无需环境变量，也无需用户手工运行 Shell**。
+本技能专供 **云端 Agent** 在完成 \`git commit && git push\` 后自主调用本机执行环境（默认 \`${defaultHarness || "agy"}\`），已内置项目级配置（\`.agents/bridge.json\`）。
 
+${userInitSection}
 ## 执行前检查
 
 1. **环境判定**：检查项目目录下是否存在 \`${marker}\` 或环境变量 \`AGY_BRIDGE_LOCAL_SESSION=1\`；若存在则说明当前在本机环境，**严禁调用本技能**；不存在则为 Antigravity 云端，可执行下方派发。
@@ -276,6 +309,8 @@ export async function writeRepoBridgeFiles({
       group: project.group || "",
       defaultChannel: project.defaultChannel || "http",
       localMarkerFile,
+      defaultHarness: project.harness || "",
+      requireUserAuth: Boolean(project.requireUserAuth),
     }),
   );
 
@@ -289,11 +324,21 @@ export async function writeRepoBridgeFiles({
       localContext: project.localContext,
       localMarkerFile,
       allowGitPush: project.allowGitPush !== false,
+      defaultHarness: project.harness || "",
+      requireUserAuth: Boolean(project.requireUserAuth),
     }),
   );
 
   const skillPath = path.join(agentsDir, "skills", "cloud-local-handoff", "SKILL.md");
-  await writeFileAtomic(skillPath, buildWorkspaceSkillMd({ projectId: project.id, localMarkerFile }));
+  await writeFileAtomic(
+    skillPath,
+    buildWorkspaceSkillMd({
+      projectId: project.id,
+      localMarkerFile,
+      defaultHarness: project.harness || "",
+      requireUserAuth: Boolean(project.requireUserAuth),
+    }),
+  );
 
   const scriptDstPath = path.join(skillScriptsDir, "handoff.sh");
   const scriptBytes = await fsp.readFile(handoffScriptSource, "utf8");
@@ -312,6 +357,8 @@ export async function writeRepoBridgeFiles({
   await upsertAgentsMdPointer(agentsMdPath, project.id, localMarkerFile);
 
   const { gitignorePath } = await ensureGitignoreEntry(repoPath, localMarkerFile);
+  await ensureGitignoreEntry(repoPath, "current_user*");
+  await ensureGitignoreEntry(repoPath, ".agents/current_user*");
   const { markerPath: localMarkerPath } = await ensureLocalMarkerFile(repoPath, localMarkerFile);
 
   return {

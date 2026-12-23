@@ -1,6 +1,6 @@
 import http from "node:http";
 import { createAuthVerifier } from "./auth.js";
-import { canAccessPeerProject, findProject } from "./config.js";
+import { canAccessPeerProject, canUserAccessProject, findProject } from "./config.js";
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -32,14 +32,26 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
   const verifyAuth = createAuthVerifier({
     getSecret,
     getProjects: () => orchestrator.config?.projects || [],
+    getUsers: () => orchestrator.config?.users || {},
+    getRequireUserAuth: () => Boolean(orchestrator.config?.security?.requireUserAuth),
     replayWindowSec,
   });
 
-  function assertScopeForRecord(auth, rec) {
-    if (auth.scope === "project" && rec && rec.projectId !== auth.scopedProjectId) {
-      return false;
+  function checkRecordAccess(auth, rec) {
+    if (!rec) return { ok: true };
+    if (auth.scope === "project" && rec.projectId !== auth.scopedProjectId) {
+      return { ok: false, code: "FORBIDDEN_PROJECT_SCOPE", message: "无权访问其他项目的协同任务" };
     }
-    return true;
+    if (auth.scope === "user" && auth.userRole !== "admin") {
+      const proj = findProject(orchestrator.config, { projectId: rec.projectId });
+      if (!proj || !canUserAccessProject(auth.user, proj)) {
+        return { ok: false, code: "FORBIDDEN_USER_PROJECT_SCOPE", message: "当前用户无权访问该项目的协同任务" };
+      }
+      if (rec.userId && rec.userId.toLowerCase() !== String(auth.userId || "").toLowerCase()) {
+        return { ok: false, code: "FORBIDDEN_USER_SCOPE", message: "当前用户无权访问或操作其他用户的协同任务" };
+      }
+    }
+    return { ok: true };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -89,6 +101,13 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
           const reqProj = String(payload.projectId || payload.project || "").trim();
           const reqRepo = String(payload.repoUrl || payload.remoteUrl || "").trim();
           const scopedProj = findProject(orchestrator.config, { projectId: auth.scopedProjectId });
+          if (scopedProj?.requireUserAuth) {
+            sendJson(res, 401, {
+              error: `项目 ${scopedProj.id} 已开启多用户强制实名验签，请配置云端 current_user 密钥文件`,
+              code: "AUTH_USER_REQUIRED",
+            });
+            return;
+          }
           if (reqProj) {
             const matchedByName = findProject(orchestrator.config, { projectId: reqProj });
             if (!matchedByName || matchedByName.id !== auth.scopedProjectId) {
@@ -121,6 +140,58 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
             }
           }
           payload.projectId = auth.scopedProjectId;
+          payload.userId = "";
+          payload.authScope = "project";
+          payload.userSessionId = String(payload.userSessionId || auth.sessionId || "").trim();
+        } else if (auth.scope === "user") {
+          const targetProj = findProject(orchestrator.config, {
+            projectId: payload.projectId || payload.project || auth.scopedProjectId,
+            repoUrl: payload.repoUrl || payload.remoteUrl,
+          });
+          if (targetProj && !canUserAccessProject(auth.user, targetProj)) {
+            sendJson(res, 403, {
+              error: `用户 ${auth.userId} 未被授权派发项目 ${targetProj.id}`,
+              code: "FORBIDDEN_USER_PROJECT_SCOPE",
+            });
+            return;
+          }
+          if (targetProj && Array.isArray(payload.targets)) {
+            for (const t of payload.targets) {
+              if (!t || typeof t !== "object") continue;
+              const peerProj = findProject(orchestrator.config, {
+                projectId: t.projectId || t.project,
+                repoUrl: t.repoUrl || t.remoteUrl,
+              });
+              if (!peerProj || !canAccessPeerProject(targetProj, peerProj) || !canUserAccessProject(auth.user, peerProj)) {
+                sendJson(res, 403, {
+                  error: `用户 ${auth.userId} 无权协同关联项目仓库`,
+                  code: "FORBIDDEN_USER_PROJECT_SCOPE",
+                });
+                return;
+              }
+            }
+          }
+          if (!payload.projectId && !payload.project && auth.scopedProjectId) {
+            payload.projectId = auth.scopedProjectId;
+          }
+          payload.userId = auth.userId;
+          payload.userSessionId = String(payload.userSessionId || auth.sessionId || "").trim();
+          payload.authScope = "user";
+          payload._authenticatedUser = auth.user;
+        } else {
+          const targetProj = findProject(orchestrator.config, {
+            projectId: payload.projectId || payload.project,
+            repoUrl: payload.repoUrl || payload.remoteUrl,
+          });
+          if (targetProj?.requireUserAuth) {
+            sendJson(res, 401, {
+              error: `项目 ${targetProj.id} 已开启多用户强制实名验签，请通过 X-Bridge-User 用户密钥发起请求`,
+              code: "AUTH_USER_REQUIRED",
+            });
+            return;
+          }
+          payload.authScope = "global";
+          payload.userSessionId = String(payload.userSessionId || auth.sessionId || "").trim();
         }
         const { replay, record } = await orchestrator.dispatchHandoff(payload);
         sendJson(res, replay ? 200 : 202, { replay, handoff: record });
@@ -129,8 +200,18 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
 
       if (method === "GET" && pathname === "/api/v1/handoffs") {
         const limit = Number(urlObj.searchParams.get("limit") || 30);
-        const scopeFilter = auth.scope === "project" ? auth.scopedProjectId : "";
-        sendJson(res, 200, { handoffs: orchestrator.listHandoffs(limit, scopeFilter) });
+        const queryUser = String(urlObj.searchParams.get("user") || "").trim();
+        const scopeFilter =
+          auth.scope === "project" ? auth.scopedProjectId : String(urlObj.searchParams.get("project") || "").trim();
+        const userFilter = auth.scope === "user" && auth.userRole !== "admin" ? auth.userId : queryUser;
+        const projPredicate =
+          auth.scope === "user" && auth.userRole !== "admin"
+            ? (projectId) => {
+                const proj = findProject(orchestrator.config, { projectId });
+                return Boolean(proj && canUserAccessProject(auth.user, proj));
+              }
+            : null;
+        sendJson(res, 200, { handoffs: orchestrator.listHandoffs(limit, scopeFilter, userFilter, projPredicate) });
         return;
       }
 
@@ -148,8 +229,9 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
             sendJson(res, 404, { error: "Handoff not found", code: "NOT_FOUND" });
             return;
           }
-          if (!assertScopeForRecord(auth, rec)) {
-            sendJson(res, 403, { error: "无权访问其他项目的协同任务", code: "FORBIDDEN_PROJECT_SCOPE" });
+          const access = checkRecordAccess(auth, rec);
+          if (!access.ok) {
+            sendJson(res, 403, { error: access.message, code: access.code });
             return;
           }
           sendJson(res, 200, { handoff: rec });
@@ -162,8 +244,9 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
             sendJson(res, 404, { error: "Handoff not found", code: "NOT_FOUND" });
             return;
           }
-          if (!assertScopeForRecord(auth, pre)) {
-            sendJson(res, 403, { error: "无权等待其他项目的协同任务", code: "FORBIDDEN_PROJECT_SCOPE" });
+          const access = checkRecordAccess(auth, pre);
+          if (!access.ok) {
+            sendJson(res, 403, { error: access.message, code: access.code });
             return;
           }
           const timeoutSec = Number(urlObj.searchParams.get("timeout") || 60);
@@ -178,8 +261,9 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
             sendJson(res, 404, { error: "Handoff not found", code: "NOT_FOUND" });
             return;
           }
-          if (!assertScopeForRecord(auth, pre)) {
-            sendJson(res, 403, { error: "无权清理其他项目的协同任务", code: "FORBIDDEN_PROJECT_SCOPE" });
+          const access = checkRecordAccess(auth, pre);
+          if (!access.ok) {
+            sendJson(res, 403, { error: access.message, code: access.code });
             return;
           }
           const acked = await orchestrator.ackHandoff(handoffId);
@@ -193,8 +277,9 @@ export function createBridgeServer({ orchestrator, getSecret, replayWindowSec = 
             sendJson(res, 404, { error: "Handoff not found", code: "NOT_FOUND" });
             return;
           }
-          if (!assertScopeForRecord(auth, pre)) {
-            sendJson(res, 403, { error: "无权取消其他项目的协同任务", code: "FORBIDDEN_PROJECT_SCOPE" });
+          const access = checkRecordAccess(auth, pre);
+          if (!access.ok) {
+            sendJson(res, 403, { error: access.message, code: access.code });
             return;
           }
           const cancelled = await orchestrator.cancelHandoff(handoffId);
